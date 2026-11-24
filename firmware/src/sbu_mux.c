@@ -4,6 +4,7 @@
  */
 
 #include "adc.h"
+#include "sbu_mux.h"
 #include "tps6699x.h"
 
 #include <zephyr/device.h>
@@ -47,6 +48,9 @@ struct sbu_mux_data {
 	struct sbu_mux_cfg *cfg;
 	struct k_timer drv_timer;
 	struct k_work drv_wq;
+#if IS_ENABLED(CONFIG_SBU_MUX_TYPE_PDC)
+	int64_t hold_until_ms;
+#endif
 
 	int mux_en;
 	int count;
@@ -59,6 +63,12 @@ static void sbu_mux_wq_cb(struct k_work *wq)
 	struct sbu_mux_data *data =
 		CONTAINER_OF(wq, struct sbu_mux_data, drv_wq);
 	const struct sbu_mux_cfg *cfg = data->cfg;
+
+#if IS_ENABLED(CONFIG_SBU_MUX_TYPE_PDC)
+	if (k_uptime_get() < data->hold_until_ms) {
+		return;
+	}
+#endif
 
 	/* Read sbu voltage levels */
 	int sbu1 = adc_ch_read(ADC_CH_SBU1_DET);
@@ -225,3 +235,27 @@ static int sbu_mux_init(const struct device *dev)
 			      CONFIG_APPLICATION_INIT_PRIORITY, NULL);
 
 DT_INST_FOREACH_STATUS_OKAY(DRV_INST_DEFINE)
+
+#define SBU_MUX_PDC_RESET_HOLD_MS 6000
+
+void sbu_mux_pdc_hold(void)
+{
+#if IS_ENABLED(CONFIG_SBU_MUX_TYPE_PDC)
+	struct sbu_mux_data *data = &drv_data_0;
+
+	data->hold_until_ms = k_uptime_get() + SBU_MUX_PDC_RESET_HOLD_MS;
+	data->mux_en = 0;
+	data->count = 0;
+	data->last = MODE_SBU_OTHER;
+#endif
+}
+
+void sbu_mux_pdc_resume(void)
+{
+#if IS_ENABLED(CONFIG_SBU_MUX_TYPE_PDC)
+	struct sbu_mux_data *data = &drv_data_0;
+
+	data->hold_until_ms = 0;
+	k_work_submit(&data->drv_wq);
+#endif
+}

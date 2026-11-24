@@ -5,6 +5,7 @@
 #include "adc.h"
 #include "bypass.h"
 #include "led.h"
+#include "sbu_mux.h"
 #include "tps6699x.h"
 #include "tps6699x_reg.h"
 
@@ -20,6 +21,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
+#include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
 #define DT_DRV_COMPAT ti_tps6699x
@@ -29,7 +31,9 @@
 #endif
 
 #define TPS_4CC_POLL_DELAY K_USEC(200)
-#define TPS_RESET_DELAY K_MSEC(2000)
+#define TPS_GAID_BOOT_DELAY K_MSEC(1500)
+#define TPS_GAID_POLL_DELAY K_MSEC(50)
+#define TPS_GAID_POLL_TIMEOUT_MS 2000
 #define TPS_DR_SWAP_POLL_ATTEMPTS 10
 #define TPS_DR_SWAP_POLL_DELAY_MS 50
 
@@ -580,25 +584,89 @@ int tps_cmd_disc(const struct device *dev, uint8_t delay)
 	return ret;
 }
 
+static int tps_set_debug_accessory_mode(const struct device *dev,
+					enum tps_debug_accessory_mode mode);
+#ifdef CONFIG_TPS6699X_INTERRUPTS
+static void tps_configure_irq_masks(const struct device *dev);
+static void tps_reinit_after_reset(const struct device *dev);
+#endif
+
+static bool tps_mode_is_ready(const union reg_mode *mode)
+{
+	uint32_t m = sys_get_le32(mode->data);
+
+	return m == REG_MODE_APP0 || m == REG_MODE_APP1;
+}
+
 int tps_cmd_gaid(const struct device *dev, bool switch_banks)
 {
-	union reg_data cmd_data;
-	union gaid_params params;
+	const struct tps6699x_config *config = dev->config;
+	struct tps6699x_data *data = dev->data;
+	union reg_data cmd_data = { 0 };
+	union reg_command cmd = { .command = COMMAND_TASK_GAID };
+	union gaid_params params = {
+		.switch_banks = switch_banks ? GAID_MAGIC_VALUE : 0,
+		.copy_banks = 0,
+	};
+	union reg_mode mode;
+	int64_t timeout;
 	int ret;
-
-	params.switch_banks = switch_banks ? GAID_MAGIC_VALUE : 0;
-	params.copy_banks = 0;
 
 	memcpy(cmd_data.data, &params, sizeof(params));
 
-	ret = run_task_sync(dev, COMMAND_TASK_GAID, &cmd_data, sizeof(params),
-			    1, NULL);
+	/*
+	 * GAID immediately cold-resets the TPS6699x MCU, making it unresponsive
+	 * on I2C for ~1-1.6s instead of clearing REG_COMMAND_FOR_I2C1 like
+	 * normal 4CC tasks. Write the command directly, wait for boot, poll
+	 * REG_MODE, and restore volatile interrupt/port configuration.
+	 */
+	sbu_mux_pdc_hold();
 
+	k_mutex_lock(&data->lock, K_FOREVER);
+	ret = tps_xfer_reg(&config->i2c, REG_DATA_FOR_CMD1, cmd_data.raw_value,
+			   sizeof(params), I2C_MSG_WRITE);
 	if (ret == 0) {
-		k_sleep(TPS_RESET_DELAY);
+		ret = tps_xfer_reg(&config->i2c, REG_COMMAND_FOR_I2C1,
+				   cmd.raw_value, sizeof(union reg_command),
+				   I2C_MSG_WRITE);
+	}
+	if (ret) {
+		k_mutex_unlock(&data->lock);
+		sbu_mux_pdc_resume();
+		LOG_ERR("Cannot issue 'GAID' (%d)", ret);
+		return ret;
 	}
 
-	return ret;
+	k_sleep(TPS_GAID_BOOT_DELAY);
+
+	timeout = k_uptime_get() + TPS_GAID_POLL_TIMEOUT_MS;
+	while (1) {
+		ret = tps_xfer_reg(&config->i2c, REG_MODE, mode.raw_value,
+				   sizeof(union reg_mode), I2C_MSG_READ);
+		if (ret == 0 && tps_mode_is_ready(&mode)) {
+			break;
+		}
+		if (k_uptime_get() > timeout) {
+			k_mutex_unlock(&data->lock);
+			sbu_mux_pdc_resume();
+			LOG_ERR("Timed out waiting for PDC after 'GAID' (%d)",
+				ret);
+			return ret ? ret : -ETIMEDOUT;
+		}
+		k_sleep(TPS_GAID_POLL_DELAY);
+	}
+	k_mutex_unlock(&data->lock);
+
+	if (data->forced_debug_accessory_mode != DEBUG_ACCESSORY_AUTO) {
+		tps_set_debug_accessory_mode(dev,
+					     data->forced_debug_accessory_mode);
+	}
+
+#ifdef CONFIG_TPS6699X_INTERRUPTS
+	tps_reinit_after_reset(dev);
+#endif
+
+	return 0;
 }
 
 int tps_discover_identity(const struct device *dev,
@@ -857,7 +925,7 @@ static void tps_handle_new_contract_dut(struct tps6699x_data *data)
 	rv = tps_discover_identity(dev, &rx_id);
 	if (rv) {
 		LOG_ERR("Failed to discover identity: %d", rv);
-		return;
+		goto contract_done;
 	}
 
 	tps_decode_identity(&rx_id, &id);
@@ -866,7 +934,7 @@ static void tps_handle_new_contract_dut(struct tps6699x_data *data)
 	rv = tps_rd_status_port(dev, TPS_PORT_DUT, &status);
 	if (rv) {
 		LOG_ERR("Failed to read status: %d", rv);
-		return;
+		goto contract_done;
 	}
 
 	/*
@@ -911,6 +979,9 @@ static void tps_handle_new_contract_dut(struct tps6699x_data *data)
 	}
 
 	bypass_set_mode(target_bypass);
+
+contract_done:
+	sbu_mux_pdc_resume();
 }
 
 static void tps_handle_new_contract_charger(struct tps6699x_data *data)
@@ -1686,6 +1757,79 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 SHELL_CMD_REGISTER(pdc, &sub_pdc_cmds, "PDC commands", NULL);
 
 #ifdef CONFIG_TPS6699X_INTERRUPTS
+static void tps_configure_irq_masks(const struct device *dev)
+{
+	const struct tps6699x_config *cfg = dev->config;
+	struct tps6699x_data *data = dev->data;
+	union reg_interrupt irq_mask1 = { 0 };
+	union reg_interrupt irq_mask2 = { 0 };
+	int ret;
+
+	/* Unmask DUT interrupts (Port 1 / address 0x20) */
+	irq_mask1.new_contract_as_producer = 1;
+	irq_mask1.new_contract_as_consumer = 1;
+	irq_mask1.device_incompatible_error = 1;
+	irq_mask1.plug_insert_or_removal = 1;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	ret = tps_write_reg_port(cfg, TPS_PORT_DUT, REG_INTERRUPT_MASK_FOR_I2C1,
+				 irq_mask1.raw_value,
+				 sizeof(union reg_interrupt));
+	k_mutex_unlock(&data->lock);
+
+	if (ret == 0) {
+		LOG_INF("TPS6699X DUT (Port 1) Interrupt Unmasked");
+	} else {
+		LOG_ERR("Failed to write DUT IRQ mask: %d", ret);
+	}
+
+	/* Unmask Charger interrupts (Port 2 / address 0x24) */
+	irq_mask2.new_contract_as_producer = 1;
+	irq_mask2.new_contract_as_consumer = 1;
+	irq_mask2.plug_insert_or_removal = 1;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	ret = tps_write_reg_port(cfg, TPS_PORT_CHARGER,
+				 REG_INTERRUPT_MASK_FOR_I2C1,
+				 irq_mask2.raw_value,
+				 sizeof(union reg_interrupt));
+	k_mutex_unlock(&data->lock);
+
+	if (ret == 0) {
+		LOG_INF("TPS6699X Charger (Port 2) Interrupt Unmasked");
+	} else {
+		LOG_ERR("Failed to write Charger IRQ mask: %d", ret);
+	}
+}
+
+static void tps_reinit_after_reset(const struct device *dev)
+{
+	struct tps6699x_data *data = dev->data;
+	union reg_status status_dut;
+	union reg_status status_chg;
+
+	k_work_cancel_delayable(&data->re_enable_work);
+	tps_configure_irq_masks(dev);
+
+	if (tps_rd_status_port(dev, TPS_PORT_CHARGER, &status_chg) == 0) {
+		data->charger_connected = (status_chg.plug_present != 0);
+	}
+	if (tps_rd_status_port(dev, TPS_PORT_DUT, &status_dut) == 0) {
+		uint32_t pdo = 0;
+
+		data->dut_connected = (status_dut.plug_present != 0);
+		if (data->dut_connected) {
+			tps_handle_plug_insert_or_removal_dut(data);
+			if (tps_rd_active_pdo(dev, TPS_PORT_DUT, &pdo) == 0 &&
+			    pdo != 0) {
+				tps_handle_new_contract_dut(data);
+			}
+		}
+	}
+	tps_update_leds(data);
+	k_work_submit(&data->irq_work);
+}
+
 static int tps_init_interrupt(const struct device *dev)
 {
 	const struct tps6699x_config *cfg = dev->config;
@@ -1729,45 +1873,7 @@ static int tps_init_interrupt(const struct device *dev)
 		return ret;
 	}
 
-	/* Unmask DUT interrupts (Port 1 / address 0x20) */
-	union reg_interrupt irq_mask1 = { 0 };
-
-	irq_mask1.new_contract_as_producer = 1;
-	irq_mask1.new_contract_as_consumer = 1;
-	irq_mask1.device_incompatible_error = 1;
-	irq_mask1.plug_insert_or_removal = 1;
-
-	k_mutex_lock(&data->lock, K_FOREVER);
-	ret = tps_write_reg_port(cfg, TPS_PORT_DUT, REG_INTERRUPT_MASK_FOR_I2C1,
-				 irq_mask1.raw_value,
-				 sizeof(union reg_interrupt));
-	k_mutex_unlock(&data->lock);
-
-	if (ret == 0) {
-		LOG_INF("TPS6699X DUT (Port 1) Interrupt Unmasked");
-	} else {
-		LOG_ERR("Failed to write DUT IRQ mask: %d", ret);
-	}
-
-	/* Unmask Charger interrupts (Port 2 / address 0x24) */
-	union reg_interrupt irq_mask2 = { 0 };
-
-	irq_mask2.new_contract_as_producer = 1;
-	irq_mask2.new_contract_as_consumer = 1;
-	irq_mask2.plug_insert_or_removal = 1;
-
-	k_mutex_lock(&data->lock, K_FOREVER);
-	ret = tps_write_reg_port(cfg, TPS_PORT_CHARGER,
-				 REG_INTERRUPT_MASK_FOR_I2C1,
-				 irq_mask2.raw_value,
-				 sizeof(union reg_interrupt));
-	k_mutex_unlock(&data->lock);
-
-	if (ret == 0) {
-		LOG_INF("TPS6699X Charger (Port 2) Interrupt Unmasked");
-	} else {
-		LOG_ERR("Failed to write Charger IRQ mask: %d", ret);
-	}
+	tps_configure_irq_masks(dev);
 
 	return 0;
 }
