@@ -3,6 +3,7 @@
  * found in the LICENSE file.
  */
 
+#include "bypass.h"
 #include "gpio.h"
 #include "h2h.h"
 #include "h2h_flash.h"
@@ -204,6 +205,7 @@ static int bus_on(void)
 	if (rc < 0) {
 		return rc;
 	}
+	bypass_cancel_h2h_cycle(true);
 	k_msleep(10);
 
 	/* 2. Deassert SPI Flash WP# and HOLD# (logical 0 = physical HIGH) */
@@ -252,9 +254,14 @@ int h2h_bus_claim(enum h2h_owner who)
 
 	k_mutex_lock(&h2h_spi_lock, K_FOREVER);
 	if (bus_owner == H2H_OWNER_NONE) {
+		/*
+		 * Publish ownership before bus_on() sleeps so concurrent plug
+		 * IRQs see the flash bus claimed and skip H2H cycling.
+		 */
+		bus_owner = who;
 		rc = bus_on();
-		if (rc == 0) {
-			bus_owner = who;
+		if (rc != 0) {
+			bus_owner = H2H_OWNER_NONE;
 		}
 	} else if (bus_owner != who) {
 		rc = -EBUSY;

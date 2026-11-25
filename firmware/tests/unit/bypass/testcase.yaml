@@ -1,0 +1,14 @@
+# Copyright 2026 The ChromiumOS Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+tests:
+  bypass.h2h_cycle:
+    platform_allow: native_sim
+    integration_platforms:
+      - native_sim
+  bypass.h2h_cycle_v2p0:
+    extra_args: TEST_V2P0=1
+    platform_allow: native_sim
+    integration_platforms:
+      - native_sim

@@ -24,6 +24,7 @@ static const char *const h2h_client_names[H2H_RESET_CLIENT_COUNT] = {
 	[H2H_RESET_CLIENT_PENDRIVE] = "pendrive",
 	[H2H_RESET_CLIENT_FLASH] = "flash",
 	[H2H_RESET_CLIENT_DATA_DUT] = "data_dut",
+	[H2H_RESET_CLIENT_CYCLE] = "cycle",
 };
 
 static K_MUTEX_DEFINE(h2h_reset_lock);

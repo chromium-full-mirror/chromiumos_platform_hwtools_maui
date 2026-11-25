@@ -1048,6 +1048,8 @@ static void tps_handle_plug_insert_or_removal_dut(struct tps6699x_data *data)
 	data->dut_connected = (status.plug_present != 0);
 	tps_update_leds(data);
 
+	bypass_cycle_h2h();
+
 	if (data->forced_debug_accessory_mode != DEBUG_ACCESSORY_AUTO) {
 		return;
 	}
@@ -1152,16 +1154,22 @@ static void tps_irq_work_handler(struct k_work *work)
 				   sizeof(union reg_interrupt));
 		k_mutex_unlock(&data->lock);
 
-		/* Process Port 1 (DUT) Interrupts */
-		if (irq_evt1.new_contract_as_producer ||
-		    irq_evt1.new_contract_as_consumer) {
+		/*
+		 * Process Port 1 (DUT) Interrupts. Handle plug events before
+		 * new_contract so bypass_cycle_h2h() gates DUT mux OEs before
+		 * bypass_set_mode() runs and a simultaneous unplug skips
+		 * stale contract setup.
+		 */
+		if (irq_evt1.plug_insert_or_removal) {
+			tps_handle_plug_insert_or_removal_dut(data);
+		}
+		if ((irq_evt1.new_contract_as_producer ||
+		     irq_evt1.new_contract_as_consumer) &&
+		    (!irq_evt1.plug_insert_or_removal || data->dut_connected)) {
 			tps_handle_new_contract_dut(data);
 		}
 		if (irq_evt1.device_incompatible_error) {
 			tps_handle_device_incompatible(data);
-		}
-		if (irq_evt1.plug_insert_or_removal) {
-			tps_handle_plug_insert_or_removal_dut(data);
 		}
 	}
 

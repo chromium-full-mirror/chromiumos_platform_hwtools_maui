@@ -1,0 +1,87 @@
+/* Copyright 2026 The ChromiumOS Authors
+ * Use of this source code is governed by a BSD-style license that can be
+ * found in the LICENSE file.
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	gpioemu: gpioemu {
+		compatible = "zephyr,gpio-emul";
+		status = "okay";
+		#gpio-cells = <0x2>;
+		gpio-controller;
+	};
+
+	gpios {
+		compatible = "google,maui-gpios";
+
+		h2h_reset_l {
+			gpios = <&gpioemu 0 GPIO_ACTIVE_LOW>;
+		};
+
+		usb2_mux_hub_oe_l {
+			gpios = <&gpioemu 1 GPIO_ACTIVE_LOW>;
+		};
+
+		usb2_mux_hub_sel {
+			gpios = <&gpioemu 2 GPIO_ACTIVE_HIGH>;
+		};
+
+		usb3_mux_dut_oe_r_l {
+			gpios = <&gpioemu 3 GPIO_ACTIVE_LOW>;
+		};
+
+		usb3_mux_dut_sel_r {
+			gpios = <&gpioemu 4 GPIO_ACTIVE_HIGH>;
+		};
+
+		usb2_mux_dut_oe_r_l {
+			gpios = <&gpioemu 5 GPIO_ACTIVE_LOW>;
+		};
+
+		usb2_mux_dut_sel_r {
+			gpios = <&gpioemu 6 GPIO_ACTIVE_HIGH>;
+		};
+
+		usb3_mux_hub_oe_l {
+			gpios = <&gpioemu 7 GPIO_ACTIVE_LOW>;
+		};
+
+		usb3_mux_hub_sel {
+			gpios = <&gpioemu 8 GPIO_ACTIVE_HIGH>;
+		};
+
+		spi_ec_wp_mem_r_l {
+			gpios = <&gpioemu 9 GPIO_ACTIVE_LOW>;
+		};
+
+		spi_ec_hold_mem_r_l {
+			gpios = <&gpioemu 10 GPIO_ACTIVE_LOW>;
+		};
+
+		ec_mem_sel {
+			gpios = <&gpioemu 11 GPIO_ACTIVE_HIGH>;
+		};
+
+		ec_mem_oe_l {
+			gpios = <&gpioemu 12 GPIO_ACTIVE_LOW>;
+		};
+
+		usb2_dut_hub_sel {
+			gpios = <&gpioemu 13 GPIO_ACTIVE_HIGH>;
+		};
+
+		usb3_dut_hub_oe_l {
+			gpios = <&gpioemu 14 GPIO_ACTIVE_LOW>;
+		};
+
+		usb2_dut_hub_oe_l {
+			gpios = <&gpioemu 15 GPIO_ACTIVE_LOW>;
+		};
+
+		usb3_dut_hub_sel {
+			gpios = <&gpioemu 16 GPIO_ACTIVE_HIGH>;
+		};
+	};
+};

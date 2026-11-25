@@ -36,4 +36,20 @@ void bypass_set_mode(enum bypass_mode_t mode);
  */
 void bypass_set_dut_flash_override(bool active);
 
+/**
+ * Pulse H2H bridge reset (GPIO_H2H_RESET_L) and gate DUT USB mux outputs
+ * asynchronously so the Host PC re-enumerates PL27A1 across DUT plug/power
+ * transitions without blocking the system workqueue.
+ */
+void bypass_cycle_h2h(void);
+
+/**
+ * Cancel any pending asynchronous H2H reset cycle and release its reset hold.
+ *
+ * @param restore_dut_oe True to restore DUT mux output-enables when an active
+ *                       cycle is cancelled; false if the caller immediately
+ *                       drives DUT mux output-enables itself.
+ */
+void bypass_cancel_h2h_cycle(bool restore_dut_oe);
+
 #endif /* BYPASS_H_ */

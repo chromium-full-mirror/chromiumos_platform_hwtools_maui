@@ -4,6 +4,7 @@
  */
 
 #include "app_version.h"
+#include "bypass.h"
 #include "gpio.h"
 #include "h2h.h"
 #include "led.h"
@@ -99,6 +100,7 @@ static int cmd_data_dut_handler(const struct shell *sh, size_t argc,
 	}
 
 	if (strcmp(argv[1], "on") == 0) {
+		bypass_cancel_h2h_cycle(false);
 		/* Bring H2H Bridge out of reset */
 		(void)h2h_reset_release(H2H_RESET_CLIENT_DATA_DUT);
 		uint32_t holders = h2h_reset_holders();
@@ -121,6 +123,7 @@ static int cmd_data_dut_handler(const struct shell *sh, size_t argc,
 		 * For some reasons we see instabilities without this reset.
 		 */
 		(void)h2h_reset_hold(H2H_RESET_CLIENT_DATA_DUT);
+		bypass_cancel_h2h_cycle(false);
 		/* Logic 0 = Inactive (High physically for OE_L) */
 		gpio_set(GPIO_USB3_MUX_DUT_OE_R_L, 0);
 		gpio_set(GPIO_USB2_MUX_DUT_OE_R_L, 0);
@@ -128,6 +131,7 @@ static int cmd_data_dut_handler(const struct shell *sh, size_t argc,
 	} else if (strcmp(argv[1], "cycle") == 0) {
 		shell_print(sh, "DUT Data: Cycling started (1s delay)");
 		(void)h2h_reset_hold(H2H_RESET_CLIENT_DATA_DUT);
+		bypass_cancel_h2h_cycle(false);
 		gpio_set(GPIO_USB3_MUX_DUT_OE_R_L, 0);
 		gpio_set(GPIO_USB2_MUX_DUT_OE_R_L, 0);
 		k_sleep(K_MSEC(1000));
