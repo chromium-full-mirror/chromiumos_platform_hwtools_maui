@@ -36,6 +36,9 @@
 #define TPS_GAID_POLL_TIMEOUT_MS 2000
 #define TPS_DR_SWAP_POLL_ATTEMPTS 10
 #define TPS_DR_SWAP_POLL_DELAY_MS 50
+#define TPS_BOOT_DELAY_MS 500
+#define TPS_PROBE_RETRIES 5
+#define TPS_PROBE_RETRY_DELAY_MS 100
 
 /** Split streaming transfers down into chunks of this size for more manageable
  *  I2C write lengths.
@@ -1836,9 +1839,6 @@ static int tps_init_interrupt(const struct device *dev)
 	struct tps6699x_data *data = dev->data;
 	int ret;
 
-	/* Robustness delay: give PDC time to start its bootloader */
-	k_msleep(500);
-
 	/* Initialize IRQ work */
 	k_work_init(&data->irq_work, tps_irq_work_handler);
 
@@ -1906,12 +1906,29 @@ static int tps6699x_init(const struct device *dev)
 #ifdef CONFIG_TPS6699X_INTERRUPTS
 	union reg_status status_dut;
 	union reg_status status_chg;
-	int ret;
+	int ret = 0;
 
-	/* Probe PDC over I2C first before enabling GPIO interrupts */
-	ret = tps_rd_status_port(dev, TPS_PORT_DUT, &status_dut);
+	/*
+	 * Robustness delay: give the TPS6699x time to boot from SPI flash
+	 * before probing over I2C (MSPM0 reaches POST_KERNEL in ~1-2 ms on
+	 * cold boot, before the PDC is ready to ACK).
+	 */
+	k_msleep(TPS_BOOT_DELAY_MS);
+
+	/* Probe PDC over I2C with bounded retries before enabling GPIO IRQs */
+	for (int attempt = 0; attempt < TPS_PROBE_RETRIES; attempt++) {
+		ret = tps_rd_status_port(dev, TPS_PORT_DUT, &status_dut);
+		if (ret == 0) {
+			break;
+		}
+		if (attempt + 1 < TPS_PROBE_RETRIES) {
+			k_msleep(TPS_PROBE_RETRY_DELAY_MS);
+		}
+	}
 	if (ret) {
-		LOG_WRN("Failed to read PDC status (%d); PDC not present", ret);
+		LOG_WRN("Failed to read PDC status after %d probes (%d); "
+			"PDC not present",
+			TPS_PROBE_RETRIES, ret);
 		return ret;
 	}
 
