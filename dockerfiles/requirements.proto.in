@@ -1,0 +1,11 @@
+# Copyright 2026 The ChromiumOS Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+#
+# Input for: pip-compile --generate-hashes --allow-unsafe dockerfiles/requirements.proto.in
+#
+# Dependencies for tools/scripts/gen_proto.sh. grpcio-tools and protobuf are
+# pinned to match the protobuf runtime in dockerfiles/requirements.utils.compiled
+# (gencode must not be newer than the runtime).
+grpcio-tools==1.84.0
+protobuf==7.36.2
