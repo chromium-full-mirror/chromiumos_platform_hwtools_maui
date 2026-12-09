@@ -66,6 +66,7 @@ static void before_each(void *fixture)
 	(void)h2h_reset_release(H2H_RESET_CLIENT_PENDRIVE);
 	(void)h2h_reset_release(H2H_RESET_CLIENT_FLASH);
 	(void)h2h_reset_release(H2H_RESET_CLIENT_DATA_DUT);
+	(void)h2h_reset_release(H2H_RESET_CLIENT_HOSTMUX);
 
 	memset(mock_gpio_val, 0, sizeof(mock_gpio_val));
 	mock_gpio_val[TEST_USB2_DUT_OE] = 1;

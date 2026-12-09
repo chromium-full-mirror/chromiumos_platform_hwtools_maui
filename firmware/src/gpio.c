@@ -134,7 +134,17 @@ static int gpios_init(const struct device *dev)
 		if (rv < 0)
 			LOG_ERR("Couldn't configure GPIO: %s", gp->name);
 
-		if (gp->flags & GPIO_OUTPUT) {
+		if ((gp->flags & GPIO_OUTPUT) &&
+		    !(gp->flags &
+		      (GPIO_OUTPUT_INIT_LOW | GPIO_OUTPUT_INIT_HIGH))) {
+			/*
+			 * No init level: the pin keeps the level an earlier
+			 * boot stage left in the output latch, so read it back
+			 * instead of assuming 0.
+			 */
+			rv = gpio_pin_get(gp->port, gp->pin);
+			gp->value = (rv > 0) ? 1 : 0;
+		} else if (gp->flags & GPIO_OUTPUT) {
 			gp->value = !!(gp->flags & GPIO_OUTPUT_INIT_HIGH);
 			if ((gp->flags &
 			     (GPIO_ACTIVE_LOW | GPIO_OUTPUT_INIT_LOGICAL)) ==

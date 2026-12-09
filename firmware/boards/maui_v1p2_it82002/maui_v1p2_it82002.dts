@@ -178,8 +178,15 @@
 		};
 
 		usb3_mux_host_sel: usb3_mux_host_sel_r {
-			/* Pin B12: GPE3 -> USB3_MUX_HOST_SEL_R */
-			gpios = <&gpioe 3 (GPIO_OUTPUT_INACTIVE | GPIO_ACTIVE_HIGH)>;
+			/* Pin B12: GPE3 -> USB3_MUX_HOST_SEL_R
+			 *
+			 * Output with no init level: the App keeps whatever the
+			 * RW bootloader's early host-mux hook selected (SEL=1 for
+			 * a host on CC1). Without that hook the data register is
+			 * still at its reset value 0, the same as the R56
+			 * pull-down (CC2 path). host_mux reads the level back.
+			 */
+			gpios = <&gpioe 3 (GPIO_OUTPUT | GPIO_ACTIVE_HIGH)>;
 		};
 
 		/* ==================== Digital Inputs ==================== */

@@ -8,7 +8,10 @@
 
 #include <stdint.h>
 
-/* BBRAM Offsets */
+/*
+ * BBRAM Offsets. Also used: 12..15 EPLR retry (it82002_mcuboot_hook.c),
+ * 16..35 RW early host-mux record (it82002_mcuboot_hook.c, host_mux.c).
+ */
 #define BBRAM_OFFSET_BOOT_TARGET 0
 #define BBRAM_OFFSET_CRASHLOOP_CNT 4
 #define BBRAM_OFFSET_TEST_MAGIC 8

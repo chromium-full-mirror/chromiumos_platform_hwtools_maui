@@ -79,6 +79,73 @@ config MAUI_HOST_MUX
 	  the firmware-update path. Recovery then needs the RO/RW bootloaders,
 	  which do not run this module.
 
+config MAUI_HOST_MUX_HUB_REENUM
+	bool "Re-enumerate the host hub and H2H bridge on host orientation"
+	depends on MAUI_HOST_MUX
+	default y if BOARD_MAUI_V1P2_IT82002
+	default y if BOARD_MAUI_V2P0_IT82002
+	help
+	  The host hub (TUSB8041) leaves reset on its own ~10 ms after power-up
+	  and senses VBUS from the board 5 V rail, so during the RO/RW boot it
+	  attaches with the USB3 host mux at its strap default (SEL=0, CC2
+	  only). In the other orientation, or after the mux changes, the hub
+	  and the PL27A1 behind it stay on USB2 until reset.
+
+	  With this enabled, the App start no longer drops the mux output, and
+	  the hub is reset only when SEL has to change (decided on SEL vs host
+	  CC; the hub's SS_UP/HS_UP pins are straps, not link status, because
+	  stsOutputEn in hub reg 0xF0 resets to 0):
+	   - first orientation after App start with SEL already matching CC
+	     (CC2 on a cold boot, or what the RW bootloader selected): nothing
+	     is touched;
+	   - SEL must change: hub reset with the new SEL;
+	   - host attached after a disconnect: the hub is already held in
+	     reset, so it is released once with the right SEL.
+	  The reset sets SEL and enables the mux with the hub (and, see
+	  HOST_MUX_H2H_RELEASE_DELAY_MS, the PL27A1) held, then releases them
+	  in a non-blocking delayable work. The EC console (behind the hub)
+	  re-enumerates only when the hub is reset.
+
+	  maui_v2p0_it82002 has the same host path (U7 TMUXHS4212 with SEL/OEn
+	  pull-downs, TUSB8041 GRSTZ RC + PP5000 VBUS sense, HUB_SS_UP_STATUS on
+	  GPH4), so it is enabled there too. The MSPM0 boards keep the legacy
+	  behavior.
+
+config HOST_MUX_DEBOUNCE_SAMPLES
+	int "Consecutive identical Host CC/VBUS samples before acting"
+	default 8 if MAUI_HOST_MUX_HUB_REENUM
+	default 5
+	range 1 50
+	help
+	  Samples are HOST_MUX_PERIOD apart. The re-enumeration mode uses a
+	  longer window (160 ms, inside the USB Type-C tCCDebounce range) so
+	  DRP toggling and late VBUS do not cause hub reset storms.
+
+if MAUI_HOST_MUX_HUB_REENUM
+
+config HOST_MUX_HUB_RESET_MS
+	int "Hub reset assertion time during re-enumeration (ms)"
+	default 20
+	range 10 1000
+	help
+	  Must be >= 10 ms so the SEL/OE change has settled before the hub
+	  leaves reset.
+
+config HOST_MUX_H2H_RELEASE_DELAY_MS
+	int "Hold the PL27A1 this long after the hub leaves reset (ms)"
+	default 200
+	range 0 5000
+	help
+	  The hub reset detaches the PL27A1 anyway; keeping it in reset until
+	  the hub has had time to train its SuperSpeed upstream makes it
+	  attach once, behind an SS hub (there is no MCU-visible SS link
+	  signal to wait for). 200 ms covers the hub's reset/SS training
+	  with margin, and costs nothing but ADB showing up 200 ms later,
+	  because the App waits in a delayable work. 0 = don't hold the
+	  PL27A1 at all.
+
+endif # MAUI_HOST_MUX_HUB_REENUM
+
 config MAUI_H2H_FLASH
 	bool "H2H bridge (PL27A1) SPI flash access"
 	default y if BOARD_MAUI_V1P2_IT82002

@@ -5,6 +5,9 @@
 
 #include "adc.h"
 #include "led.h"
+#ifdef CONFIG_MAUI_HOST_MUX
+#include "host_mux.h"
+#endif
 #include "usb_init.h"
 
 #ifdef CONFIG_MAUI_HEALTH
@@ -51,6 +54,14 @@ int main(void)
 		LOG_ERR("Failed to initialize ADCs (err %d)", ret);
 		led_set_pattern(LED_GREEN, LED_PATTERN_BLINK_FAST);
 	}
+
+#ifdef CONFIG_MAUI_HOST_MUX
+	/* Polls the Host CC/VBUS ADC channels, so only after adcs_init(). */
+	ret = host_mux_init();
+	if (ret < 0) {
+		LOG_ERR("Failed to start host mux (err %d)", ret);
+	}
+#endif
 
 	ret = init_usb();
 	if (ret < 0) {
