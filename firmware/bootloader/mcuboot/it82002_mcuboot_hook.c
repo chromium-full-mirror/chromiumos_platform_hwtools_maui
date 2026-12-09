@@ -13,11 +13,20 @@
 #endif
 #include "flash_map_backend/flash_map_backend.h"
 #include "sysflash/sysflash.h"
+#ifdef CONFIG_MAUI_EARLY_HOSTMUX
+#include "hmx_bbram.h"
+#endif
 
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
+#ifdef CONFIG_MAUI_EARLY_HOSTMUX
+#include <zephyr/drivers/adc.h>
+#endif
 #include <zephyr/drivers/bbram.h>
 #include <zephyr/drivers/flash.h>
+#ifdef CONFIG_MAUI_EARLY_HOSTMUX
+#include <zephyr/drivers/gpio.h>
+#endif
 #include <zephyr/kernel.h>
 #include <zephyr/kvss/nvs.h>
 #include <zephyr/storage/flash_map.h>
@@ -369,6 +378,317 @@ static int it82002_early_clear_ilm(void)
 	return 0;
 }
 SYS_INIT(it82002_early_clear_ilm, EARLY, 0);
+
+#if defined(MAUI_RW_BOOTLOADER) && defined(CONFIG_MAUI_EARLY_HOSTMUX)
+/*
+ * Early host USB3 orientation (RW Bootloader only; the RO Bootloader is
+ * unchanged).
+ *
+ * The host USB-C port feeds the TUSB8041 hub's SuperSpeed upstream through a
+ * passive 2:1 mux (TMUXHS4212). At power-up the board pulls SEL low (CC2
+ * leg, R56) and OEn low (mux enabled, R98), and the hub leaves reset by
+ * itself about 10 ms after the rail (GRSTZ RC). With the host Rp on CC1 the
+ * hub trains its upstream through the wrong mux leg and connects USB2-only,
+ * and so does the PL27A1 H2H bridge behind it.
+ *
+ * The RW Bootloader reaches this hook after RO has validated it, so a CC1
+ * boot still shows one hub re-enumeration, but ~2 s earlier than the App's
+ * host_mux would do it, and the App then finds SEL already right.
+ *
+ * PL27A1 is held in reset from before the hub reset until the RW Bootloader
+ * exits (mcuboot_status_change(): App found, serial recovery or failure),
+ * and for at least HMX_H2H_HOLD_MS after the hub release, the same margin
+ * the App's host_mux gives the hub to train its SuperSpeed upstream before
+ * the PL27A1 attaches behind it. Its VBUS sense comes from the board 5 V,
+ * so attaching while the hub is still training could leave it at
+ * High-Speed until its next RESETB. Without a hub reset (CC2, or SEL
+ * already right) PL27A1 is not touched.
+ *
+ * There is no MCU-visible SuperSpeed link status on this board: the hub's
+ * SS_UP/HS_UP pins are tri-stated (TUSB8041 reg 0xF0 bit 4 stsOutputEn
+ * resets to 0 and no hub EEPROM is fitted) and only show their 10k strap
+ * pull-ups, so the decision is SEL versus CC only.
+ *
+ * Policy, fail-safe: anything unexpected leaves the pins as the board pulls
+ * them, which is exactly the behaviour without this hook, so the hub and the
+ * MCU's recovery USB (hub DN1) always come up.
+ *  - No host (VBUS below 4 V), CC invalid (none or both active), ADC error
+ *    or ADC timeout: do nothing.
+ *  - Host Rp on CC2: the power-up SEL is already right, do nothing.
+ *  - Host Rp on CC1 and SEL already driven for CC1 (earlier stage): nothing.
+ *  - Host Rp on CC1 otherwise: hold PL27A1, assert HUB_RESET_L, drive SEL
+ *    for CC1 and OE enabled, release the hub (driven high) after 5 ms; the
+ *    PL27A1 is released at RW exit (see above).
+ *
+ * The decision is recorded in BBRAM (hmx_bbram.h) for the App ('hostmux
+ * status'). The SEL polarity and pin names are those of maui_v1p2_it82002 and
+ * maui_v2p0_it82002 (Kconfig restricts the hook to these boards).
+ */
+
+/* Same thresholds as the App's host_mux (VBUS is read through 1:2). */
+#define HMX_CC_THRESH_MV 200
+#define HMX_VBUS_THRESH_MV 2000
+#define HMX_SAMPLES 3
+/*
+ * The ADC driver waits for its conversion interrupt without a timeout, so
+ * the conversions run in a helper thread and are abandoned after this long
+ * (9 conversions take well under 5 ms).
+ */
+#define HMX_ADC_TIMEOUT_MS 20
+#define HMX_ADC_STACK_SIZE 1024
+/*
+ * TUSB8041 needs GRSTZ low for at least 3 ms. HUB_RESET_L drives GRSTZ through
+ * 100 ohm against 1 uF (C45), ~0.1 ms time constant both ways while the pin is
+ * driven, so 5 ms leaves margin. Scale this if C45 is ever enlarged (e.g.
+ * 22 uF needs >= 15 ms).
+ */
+#define HMX_HUB_RESET_US 5000
+/*
+ * Minimum PL27A1 hold after the hub release, as the App's default
+ * CONFIG_HOST_MUX_H2H_RELEASE_DELAY_MS. App validation normally takes longer,
+ * so this only adds time when RW goes straight to serial recovery.
+ */
+#define HMX_H2H_HOLD_MS 200
+
+/*
+ * The App's devicetree packs its boot level (GPIO_OUTPUT_ACTIVE/INACTIVE, bits
+ * above 15) into the flags cell, which does not fit gpio_dt_flags_t. Keep only
+ * the polarity; the level is chosen explicitly below.
+ */
+#define HMX_GPIO(label)                                                      \
+	{                                                                    \
+		.port = DEVICE_DT_GET(                                       \
+			DT_GPIO_CTLR(DT_NODELABEL(label), gpios)),           \
+		.pin = DT_GPIO_PIN(DT_NODELABEL(label), gpios),              \
+		.dt_flags =                                                  \
+			(gpio_dt_flags_t)(DT_GPIO_FLAGS(DT_NODELABEL(label), \
+							gpios) &             \
+					  GPIO_ACTIVE_LOW),                  \
+	}
+#define HMX_ADC(label)                                     \
+	ADC_DT_SPEC_STRUCT(DT_PARENT(DT_NODELABEL(label)), \
+			   DT_PROP_BY_IDX(DT_NODELABEL(label), reg, 0))
+
+static const struct gpio_dt_spec hmx_sel = HMX_GPIO(usb3_mux_host_sel);
+static const struct gpio_dt_spec hmx_oe = HMX_GPIO(usb3_mux_host_oe);
+static const struct gpio_dt_spec hmx_hub_reset = HMX_GPIO(hub_reset);
+static const struct gpio_dt_spec hmx_h2h_reset = HMX_GPIO(h2h_reset);
+
+static const struct adc_dt_spec hmx_adc_spec[] = {
+	HMX_ADC(adc_pp5000_usb_host_vbus),
+	HMX_ADC(adc_usb_host_cc1),
+	HMX_ADC(adc_usb_host_cc2),
+};
+static int32_t hmx_adc_mv[ARRAY_SIZE(hmx_adc_spec)];
+static int hmx_adc_rc;
+static K_SEM_DEFINE(hmx_adc_done, 0, 1);
+static K_THREAD_STACK_DEFINE(hmx_adc_stack, HMX_ADC_STACK_SIZE);
+static struct k_thread hmx_adc_thread;
+
+static uint32_t hmx_ro_ticks;
+/* PL27A1 held by hmx_decide_and_apply(); uptime of the hub release. */
+static bool hmx_h2h_held;
+static uint32_t hmx_hub_release_ms;
+
+static int hmx_capture_ro_time(void)
+{
+	/*
+	 * The RO Bootloader started the 32.768 kHz free-run timer (a down
+	 * counter, hence the inversion) during its PRE_KERNEL init and jumped
+	 * here without a reset, so it is still running. Our own system timer
+	 * driver restarts it at PRE_KERNEL_2.
+	 */
+	hmx_ro_ticks = ~IT8XXX2_EXT_CNTOX(EXT_TIMER_4);
+	return 0;
+}
+SYS_INIT(hmx_capture_ro_time, EARLY, 1);
+
+static int hmx_read_mv(const struct adc_dt_spec *spec, int32_t *mv)
+{
+	int32_t sum = 0;
+	int rc;
+
+	if (!adc_is_ready_dt(spec)) {
+		return -ENODEV;
+	}
+	rc = adc_channel_setup_dt(spec);
+	if (rc != 0) {
+		return rc;
+	}
+
+	for (int i = 0; i < HMX_SAMPLES; i++) {
+		uint16_t raw = 0;
+		int32_t val;
+		struct adc_sequence seq = {
+			.buffer = &raw,
+			.buffer_size = sizeof(raw),
+		};
+
+		rc = adc_sequence_init_dt(spec, &seq);
+		if (rc != 0) {
+			return rc;
+		}
+		rc = adc_read_dt(spec, &seq);
+		if (rc != 0) {
+			return rc;
+		}
+		val = raw;
+		rc = adc_raw_to_millivolts_dt(spec, &val);
+		if (rc != 0) {
+			return rc;
+		}
+		sum += val;
+	}
+
+	*mv = sum / HMX_SAMPLES;
+	return 0;
+}
+
+static void hmx_adc_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	hmx_adc_rc = 0;
+	for (size_t i = 0; i < ARRAY_SIZE(hmx_adc_spec); i++) {
+		hmx_adc_rc = hmx_read_mv(&hmx_adc_spec[i], &hmx_adc_mv[i]);
+		if (hmx_adc_rc != 0) {
+			break;
+		}
+	}
+	k_sem_give(&hmx_adc_done);
+}
+
+static void hmx_record(const struct device *bbram_dev, uint8_t action,
+		       uint32_t uptime_ms)
+{
+	uint32_t magic = HMX_BBRAM_MAGIC;
+	uint32_t info = action;
+	uint32_t cc = ((uint32_t)CLAMP(hmx_adc_mv[1], 0, 0xFFFF)) |
+		      ((uint32_t)CLAMP(hmx_adc_mv[2], 0, 0xFFFF) << 16);
+	uint32_t vb = ((uint32_t)CLAMP(hmx_adc_mv[0], 0, 0xFFFF)) |
+		      ((uint32_t)MIN(uptime_ms, 0xFFFFU) << 16);
+
+	(void)bbram_write(bbram_dev, HMX_BBRAM_OFFSET_INFO, sizeof(info),
+			  (const uint8_t *)&info);
+	(void)bbram_write(bbram_dev, HMX_BBRAM_OFFSET_CC, sizeof(cc),
+			  (const uint8_t *)&cc);
+	(void)bbram_write(bbram_dev, HMX_BBRAM_OFFSET_VBUS, sizeof(vb),
+			  (const uint8_t *)&vb);
+	(void)bbram_write(bbram_dev, HMX_BBRAM_OFFSET_RO_TICKS,
+			  sizeof(hmx_ro_ticks), (const uint8_t *)&hmx_ro_ticks);
+	/* Magic last, so the App never sees a half-written record. */
+	(void)bbram_write(bbram_dev, HMX_BBRAM_OFFSET_MAGIC, sizeof(magic),
+			  (const uint8_t *)&magic);
+}
+
+static uint8_t hmx_decide_and_apply(void)
+{
+	int32_t vbus, cc1, cc2;
+	bool cc1_active, cc2_active;
+
+	if (!gpio_is_ready_dt(&hmx_sel) || !gpio_is_ready_dt(&hmx_oe) ||
+	    !gpio_is_ready_dt(&hmx_hub_reset) ||
+	    !gpio_is_ready_dt(&hmx_h2h_reset)) {
+		return HMX_ACT_GPIO_ERROR;
+	}
+
+	(void)k_thread_create(&hmx_adc_thread, hmx_adc_stack,
+			      K_THREAD_STACK_SIZEOF(hmx_adc_stack),
+			      hmx_adc_entry, NULL, NULL, NULL,
+			      K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+	if (k_sem_take(&hmx_adc_done, K_MSEC(HMX_ADC_TIMEOUT_MS)) != 0) {
+		/* Leave the ADC alone; the next stage re-initialises it. */
+		irq_disable(DT_IRQN(DT_NODELABEL(adc0)));
+		k_thread_abort(&hmx_adc_thread);
+		return HMX_ACT_ADC_TIMEOUT;
+	}
+	if (hmx_adc_rc != 0) {
+		return HMX_ACT_ADC_ERROR;
+	}
+
+	vbus = hmx_adc_mv[0];
+	cc1 = hmx_adc_mv[1];
+	cc2 = hmx_adc_mv[2];
+	cc1_active = cc1 > HMX_CC_THRESH_MV;
+	cc2_active = cc2 > HMX_CC_THRESH_MV;
+
+	if (vbus <= HMX_VBUS_THRESH_MV) {
+		return HMX_ACT_NO_HOST;
+	}
+	if (cc1_active == cc2_active) {
+		return HMX_ACT_CC_INVALID;
+	}
+	if (cc2_active) {
+		/* SEL is pulled low at power-up, which is the CC2 leg. */
+		return HMX_ACT_CC2_DEFAULT;
+	}
+	/*
+	 * Raw read on purpose: the pin is not configured in this stage yet
+	 * (configuring it would drop whatever an earlier stage drives), and
+	 * SEL is active-high, so raw 1 = CC1 leg.
+	 */
+	if (gpio_pin_get_raw(hmx_sel.port, hmx_sel.pin) > 0) {
+		/* An earlier stage already pointed the mux at CC1. */
+		return HMX_ACT_CC1_ALREADY;
+	}
+
+	/*
+	 * Host Rp on CC1: hold PL27A1 and reset the hub with the mux pointed
+	 * at CC1.
+	 * Logical levels: SEL active-high (1 = CC1 leg, see
+	 * CONFIG_HOST_MUX_SEL_INVERTED in the App), OE/reset active-low.
+	 */
+	(void)gpio_pin_configure_dt(&hmx_h2h_reset, GPIO_OUTPUT_ACTIVE);
+	hmx_h2h_held = true;
+	(void)gpio_pin_configure_dt(&hmx_hub_reset, GPIO_OUTPUT_ACTIVE);
+	(void)gpio_pin_configure_dt(&hmx_sel, GPIO_OUTPUT_ACTIVE);
+	(void)gpio_pin_configure_dt(&hmx_oe, GPIO_OUTPUT_ACTIVE);
+	k_busy_wait(HMX_HUB_RESET_US);
+	/* Driven high (not released to input), so GRSTZ rises in ~0.1 ms. */
+	(void)gpio_pin_set_dt(&hmx_hub_reset, 0);
+	hmx_hub_release_ms = k_uptime_get_32();
+	/* PL27A1 is released at RW exit, see hmx_release_h2h(). */
+	return HMX_ACT_CC1_RESET;
+}
+
+/*
+ * Called on every RW Bootloader exit (App found, serial recovery entered, no
+ * image / boot failed), from the MCUboot main thread. The App's gpios_init()
+ * drives h2h_reset_l inactive as well.
+ */
+static void hmx_release_h2h(void)
+{
+	uint32_t held_ms;
+
+	if (!hmx_h2h_held) {
+		return;
+	}
+	held_ms = k_uptime_get_32() - hmx_hub_release_ms;
+	if (held_ms < HMX_H2H_HOLD_MS) {
+		k_msleep(HMX_H2H_HOLD_MS - held_ms);
+	}
+	(void)gpio_pin_set_dt(&hmx_h2h_reset, 0);
+	hmx_h2h_held = false;
+}
+
+static int hmx_early_host_mux(void)
+{
+	const struct device *const bbram_dev =
+		DEVICE_DT_GET(DT_NODELABEL(bbram));
+	uint32_t uptime_ms = k_uptime_get_32();
+	uint8_t action;
+
+	action = hmx_decide_and_apply();
+	if (device_is_ready(bbram_dev)) {
+		hmx_record(bbram_dev, action, uptime_ms);
+	}
+	return 0;
+}
+/* After the PRE_KERNEL_1 ADC/GPIO/BBRAM drivers; before MCUboot's main(). */
+SYS_INIT(hmx_early_host_mux, POST_KERNEL, CONFIG_MAUI_EARLY_HOSTMUX_PRIO);
+#endif /* MAUI_RW_BOOTLOADER && CONFIG_MAUI_EARLY_HOSTMUX */
 
 void sys_arch_reboot(int type)
 {
@@ -802,6 +1122,18 @@ fih_ret boot_go_hook(struct boot_rsp *rsp)
 void mcuboot_status_change(mcuboot_status_type_t status)
 {
 #if defined(MAUI_RW_BOOTLOADER)
+#ifdef CONFIG_MAUI_EARLY_HOSTMUX
+	switch (status) {
+	case MCUBOOT_STATUS_BOOTABLE_IMAGE_FOUND:
+	case MCUBOOT_STATUS_SERIAL_DFU_ENTERED:
+	case MCUBOOT_STATUS_NO_BOOTABLE_IMAGE_FOUND:
+	case MCUBOOT_STATUS_BOOT_FAILED:
+		hmx_release_h2h();
+		break;
+	default:
+		break;
+	}
+#endif
 	if (status == MCUBOOT_STATUS_SERIAL_DFU_ENTERED) {
 		it82002_prepare_usb_serial_descriptor();
 	}

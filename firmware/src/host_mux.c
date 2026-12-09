@@ -14,6 +14,8 @@
 
 #if defined(CONFIG_MAUI_HOST_MUX_HUB_REENUM) && \
 	DT_NODE_EXISTS(DT_NODELABEL(bbram)) && IS_ENABLED(CONFIG_BBRAM)
+#include "hmx_bbram.h"
+
 #include <zephyr/drivers/bbram.h>
 #define HOST_MUX_HAVE_RW_RECORD 1
 #endif
@@ -92,35 +94,6 @@ enum reenum_result {
 #endif /* CONFIG_MAUI_HOST_MUX_HUB_REENUM */
 
 #ifdef HOST_MUX_HAVE_RW_RECORD
-/*
- * Record written to BBRAM by the RW Bootloader's early host-mux hook
- * (CONFIG_MAUI_EARLY_HOSTMUX) on every boot, magic written last. Read once at
- * App start, then the magic is cleared so a later boot without the hook does
- * not show stale data. Must match HMX_BBRAM_* in it82002_mcuboot_hook.c.
- *
- * BBRAM map (see also health.h): 0..11 health/boot target, 12..15 EPLR retry
- * (bootloader), 16..35 this record. 0xbc..0xbf belong to the IT8XXX2 driver.
- */
-#define RW_REC_OFF_MAGIC 16
-#define RW_REC_OFF_INFO 20 /* [7:0] action */
-#define RW_REC_OFF_CC 24 /* [15:0] CC1 mV, [31:16] CC2 mV */
-#define RW_REC_OFF_VBUS_UPTIME 28 /* [15:0] VBUS mV, [31:16] RW uptime ms */
-#define RW_REC_OFF_RO_TICKS 32 /* RO free-run timer at RW entry */
-#define RW_REC_MAGIC 0x484D5831UL /* 'HMX1' */
-#define RW_REC_TICK_HZ 32768U
-
-/* Actions recorded by the RW hook (HMX_ACT_* in it82002_mcuboot_hook.c). */
-enum rw_rec_action {
-	RW_REC_ACT_NO_HOST = 1,
-	RW_REC_ACT_CC_INVALID = 2,
-	RW_REC_ACT_ADC_ERROR = 3,
-	RW_REC_ACT_GPIO_ERROR = 4,
-	RW_REC_ACT_CC2_DEFAULT = 5,
-	RW_REC_ACT_CC1_RESET = 6,
-	RW_REC_ACT_CC1_ALREADY = 7,
-	RW_REC_ACT_ADC_TIMEOUT = 8,
-};
-
 struct rw_hook_record {
 	bool valid;
 	uint32_t info;
@@ -507,45 +480,45 @@ static void rw_record_capture(void)
 	uint32_t magic = 0;
 
 	if (!device_is_ready(bbram_dev) ||
-	    bbram_read(bbram_dev, RW_REC_OFF_MAGIC, sizeof(magic),
+	    bbram_read(bbram_dev, HMX_BBRAM_OFFSET_MAGIC, sizeof(magic),
 		       (uint8_t *)&magic) != 0 ||
-	    magic != RW_REC_MAGIC) {
+	    magic != HMX_BBRAM_MAGIC) {
 		return;
 	}
 
-	(void)bbram_read(bbram_dev, RW_REC_OFF_INFO, sizeof(uint32_t),
+	(void)bbram_read(bbram_dev, HMX_BBRAM_OFFSET_INFO, sizeof(uint32_t),
 			 (uint8_t *)&rw_record.info);
-	(void)bbram_read(bbram_dev, RW_REC_OFF_CC, sizeof(uint32_t),
+	(void)bbram_read(bbram_dev, HMX_BBRAM_OFFSET_CC, sizeof(uint32_t),
 			 (uint8_t *)&rw_record.cc);
-	(void)bbram_read(bbram_dev, RW_REC_OFF_VBUS_UPTIME, sizeof(uint32_t),
+	(void)bbram_read(bbram_dev, HMX_BBRAM_OFFSET_VBUS, sizeof(uint32_t),
 			 (uint8_t *)&rw_record.vbus_uptime);
-	(void)bbram_read(bbram_dev, RW_REC_OFF_RO_TICKS, sizeof(uint32_t),
+	(void)bbram_read(bbram_dev, HMX_BBRAM_OFFSET_RO_TICKS, sizeof(uint32_t),
 			 (uint8_t *)&rw_record.ro_ticks);
 	rw_record.valid = true;
 
 	magic = 0;
-	(void)bbram_write(bbram_dev, RW_REC_OFF_MAGIC, sizeof(magic),
+	(void)bbram_write(bbram_dev, HMX_BBRAM_OFFSET_MAGIC, sizeof(magic),
 			  (const uint8_t *)&magic);
 }
 
 static const char *rw_record_action_name(uint32_t action)
 {
 	switch (action) {
-	case RW_REC_ACT_NO_HOST:
+	case HMX_ACT_NO_HOST:
 		return "no host (VBUS low)";
-	case RW_REC_ACT_CC_INVALID:
+	case HMX_ACT_CC_INVALID:
 		return "CC invalid";
-	case RW_REC_ACT_ADC_ERROR:
+	case HMX_ACT_ADC_ERROR:
 		return "ADC error";
-	case RW_REC_ACT_GPIO_ERROR:
+	case HMX_ACT_GPIO_ERROR:
 		return "GPIO error";
-	case RW_REC_ACT_CC2_DEFAULT:
+	case HMX_ACT_CC2_DEFAULT:
 		return "CC2, default SEL kept (no-op)";
-	case RW_REC_ACT_CC1_RESET:
+	case HMX_ACT_CC1_RESET:
 		return "CC1, hub reset with SEL=1";
-	case RW_REC_ACT_CC1_ALREADY:
+	case HMX_ACT_CC1_ALREADY:
 		return "CC1, SEL already set by an earlier stage (no reset)";
-	case RW_REC_ACT_ADC_TIMEOUT:
+	case HMX_ACT_ADC_TIMEOUT:
 		return "ADC timeout (nothing touched)";
 	default:
 		return "unknown";
@@ -563,7 +536,7 @@ static void rw_record_print(const struct shell *sh)
 	uint32_t action = rw_record.info & 0xFFU;
 	uint32_t stage_uptime_ms = rw_record.vbus_uptime >> 16;
 	uint32_t ro_ms = (uint32_t)(((uint64_t)rw_record.ro_ticks * 1000U) /
-				    RW_REC_TICK_HZ);
+				    HMX_BBRAM_TICK_HZ);
 
 	shell_print(sh, "RW early hook: %s", rw_record_action_name(action));
 	shell_print(sh, "  CC1/CC2/VBUS: %u / %u / %u mV",

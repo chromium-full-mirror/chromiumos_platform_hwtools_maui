@@ -1,0 +1,28 @@
+# Copyright 2026 The ChromiumOS Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+config MAUI_EARLY_HOSTMUX
+	bool "RW Bootloader: set the host USB3 mux before the hub enumerates"
+	# The hook hardcodes the host mux SEL polarity (CC1 -> SEL=1) and the
+	# devicetree labels of these boards, which share the host USB path.
+	depends on BOARD_MAUI_V1P2_IT82002 || BOARD_MAUI_V2P0_IT82002
+	depends on BOOT_GO_HOOKS && GPIO && BBRAM && ADC && MULTITHREADING
+	select MCUBOOT_ACTION_HOOKS
+	help
+	  In the RW Bootloader, read the host CC lines and VBUS and, if the
+	  host Rp is on CC1, reset the USB hub once with the host USB3 mux
+	  pointed at CC1, so the hub and the PL27A1 H2H bridge come up at
+	  SuperSpeed in either cable orientation. The PL27A1 is held in reset
+	  until the RW Bootloader exits (mcuboot_status_change()). Fail-safe:
+	  on no host, invalid CC or any ADC/GPIO problem the pins are left as
+	  the board pulls them. Records the decision in BBRAM for the App.
+	  Only built into the RW Bootloader (MAUI_RW_BOOTLOADER).
+
+config MAUI_EARLY_HOSTMUX_PRIO
+	int "POST_KERNEL init priority of the early host-mux hook"
+	depends on MAUI_EARLY_HOSTMUX
+	default 51
+	help
+	  The ADC, GPIO and BBRAM drivers initialize at PRE_KERNEL_1, so any
+	  POST_KERNEL priority runs after them and before MCUboot's main().

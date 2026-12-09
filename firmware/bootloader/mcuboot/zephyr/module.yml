@@ -5,3 +5,4 @@
 name: maui_mcuboot_hooks
 build:
   cmake: .
+  kconfig: zephyr/Kconfig

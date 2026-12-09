@@ -20,6 +20,8 @@ endif()
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(maui)
 
+target_include_directories(app PRIVATE include)
+
 # Machine-to-machine RPC (second CDC-ACM interface). The core lives in
 # src/rpc/rpc.c; each functional domain adds its own src/rpc/rpc_<domain>.c.
 if(CONFIG_MAUI_RPC)
