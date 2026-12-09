@@ -150,9 +150,12 @@ static int pdc_tps6699x_fwup_start(const struct device *dev)
 		return -EBUSY;
 	}
 
+	tps_health_pause(dev);
+
 	/* Enter bootloader mode */
 	rv = tfus_run(dev);
 	if (rv) {
+		tps_health_resume(dev);
 		LOG_ERR("Cannot enter bootloader mode (%d)", rv);
 		return rv;
 	}
@@ -278,16 +281,17 @@ static int pdc_tps6699x_fwup_abort(void)
 {
 	int rv;
 	union reg_data data;
+	const struct device *dev = ctx.pdc_dev;
 
-	if (ctx.pdc_dev) {
+	if (dev) {
 		LOG_INF("TFU in progress - run TFUe to reset to normal firmware.");
 
-		rv = run_task_sync(ctx.pdc_dev, COMMAND_TASK_TFUE, NULL, 0, 1,
+		rv = run_task_sync(dev, COMMAND_TASK_TFUE, NULL, 0, 1,
 				   data.raw_value);
 		LOG_INF("TFUe rv=%d, result data byte=0x%02x", rv,
 			data.data[0]);
 
-		rv = do_reset_pdc(ctx.pdc_dev);
+		rv = do_reset_pdc(dev);
 		if (rv) {
 			LOG_ERR("PDC reset failed: %d", rv);
 			LOG_ERR("Power cycle your board (battery cutoff and "
@@ -300,6 +304,10 @@ static int pdc_tps6699x_fwup_abort(void)
 	/* Reset session state */
 	LOG_INF("Ending PDC FWUP session");
 	memset(&ctx, 0, sizeof(ctx));
+
+	if (dev) {
+		tps_health_resume(dev);
+	}
 
 	return 0;
 }
@@ -353,7 +361,10 @@ static int pdc_tps6699x_fwup_complete(void)
 	LOG_INF("PDC FWUP successful");
 
 	/* Reset session state */
+	const struct device *dev = ctx.pdc_dev;
+
 	memset(&ctx, 0, sizeof(ctx));
+	tps_health_resume(dev);
 	return 0;
 }
 static int cmd_pdc_tps_fwup_start(const struct shell *sh, size_t argc,

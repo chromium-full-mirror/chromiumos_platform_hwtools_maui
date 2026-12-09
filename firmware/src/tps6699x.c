@@ -4,6 +4,7 @@
  */
 #include "adc.h"
 #include "bypass.h"
+#include "gpio.h"
 #include "led.h"
 #include "sbu_mux.h"
 #include "tps6699x.h"
@@ -21,6 +22,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
@@ -38,6 +40,16 @@
 #define TPS_DR_SWAP_POLL_DELAY_MS 50
 #define TPS_PROBE_RETRIES CONFIG_TPS6699X_PROBE_RETRIES
 #define TPS_PROBE_RETRY_DELAY_MS 100
+#define TPS_HOST_VBUS_MIN_MV 2000 /* >4.0 V pre-divider, matches host_mux.c */
+#define TPS_DBFG_MAX_RETRIES 3
+#define TPS_HEALTH_POLL_MS 1000
+#define TPS_HEALTH_RETRY_MS 250
+#define TPS_HEALTH_ERR_KICK_MS 300
+#define TPS_IRQ_MAX_BURST 4
+#define TPS_IRQ_BURST_YIELD_MS 50
+#define TPS_IRQ_ERR_BACKOFF_STEP_MS 100
+#define TPS_IRQ_ERR_BACKOFF_MAX_MS 500
+#define TPS_IRQ_STUCK_BACKOFF_MS 100
 
 /** Split streaming transfers down into chunks of this size for more manageable
  *  I2C write lengths.
@@ -72,10 +84,22 @@ struct tps6699x_config {
 
 struct tps6699x_data {
 	struct k_mutex lock;
+	/* Scratch buffer guarded by lock; keeps 52-byte struct off workqueue
+	 * stack */
+	union reg_boot_flags boot_flags_buf;
+	atomic_t dbfg_fail_count;
 #ifdef CONFIG_TPS6699X_INTERRUPTS
-	struct k_work irq_work;
+	struct k_work_delayable irq_work;
+	struct k_work_delayable health_work;
 	struct k_work_delayable re_enable_work;
 	struct gpio_callback irq_cb;
+	atomic_t health_pause_cnt;
+	atomic_t health_started;
+	atomic_t reinit_pending;
+	uint32_t last_health_mode;
+	int last_health_err;
+	uint8_t irq_err_count;
+	uint8_t irq_burst_count;
 #endif
 	const struct device *dev;
 	int forced_debug_accessory_mode;
@@ -589,8 +613,8 @@ int tps_cmd_disc(const struct device *dev, uint8_t delay)
 static int tps_set_debug_accessory_mode(const struct device *dev,
 					enum tps_debug_accessory_mode mode);
 #ifdef CONFIG_TPS6699X_INTERRUPTS
-static void tps_configure_irq_masks(const struct device *dev);
-static void tps_reinit_after_reset(const struct device *dev);
+static int tps_configure_irq_masks(const struct device *dev);
+static int tps_reinit_after_reset(const struct device *dev);
 #endif
 
 static bool tps_mode_is_ready(const union reg_mode *mode)
@@ -598,6 +622,218 @@ static bool tps_mode_is_ready(const union reg_mode *mode)
 	uint32_t m = sys_get_le32(mode->data);
 
 	return m == REG_MODE_APP0 || m == REG_MODE_APP1;
+}
+
+static bool tps_mode_is_operational(const union reg_mode *mode)
+{
+	uint32_t m = sys_get_le32(mode->data);
+
+	return tps_mode_is_ready(mode) || m == REG_MODE_DSC0 ||
+	       m == REG_MODE_DSC1 || m == REG_MODE_DSC;
+}
+
+static bool tps_vin_3v3_present(void)
+{
+	int host_vbus_mv = adc_ch_read(ADC_CH_PP5000_USB_HOST_VBUS);
+	int pp3300_pg = gpio_get(GPIO_PP3300_PG_OD);
+	int pp5000_cutoff = gpio_get(GPIO_PP5000_CUTOFF);
+
+	/*
+	 * PP3300_PG_OD has an internal pull-up and is Hi-Z when PP5000 is
+	 * absent or cut off, so require valid Host VBUS (>4.0 V pre-divider),
+	 * PP5000_CUTOFF deasserted (0), and PP3300 Power Good (1) before
+	 * confirming TPS66994 VIN_3V3 is up.
+	 */
+	return host_vbus_mv > TPS_HOST_VBUS_MIN_MV && pp3300_pg == 1 &&
+	       pp5000_cutoff == 0;
+}
+
+static int tps_rd_power_path_status(const struct device *dev,
+				    union reg_power_path_status *buf)
+{
+	const struct tps6699x_config *config = dev->config;
+	struct tps6699x_data *data = dev->data;
+	int ret;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	ret = tps_xfer_reg(&config->i2c, REG_POWER_PATH_STATUS, buf->raw_value,
+			   sizeof(union reg_power_path_status), I2C_MSG_READ);
+	k_mutex_unlock(&data->lock);
+
+	return ret;
+}
+
+static int tps_exit_dead_battery_if_ready(const struct device *dev)
+{
+	const struct tps6699x_config *config = dev->config;
+	struct tps6699x_data *data = dev->data;
+	union reg_power_path_status pps;
+	bool dead_battery;
+	atomic_val_t fails;
+	int rv;
+
+	if (!tps_vin_3v3_present()) {
+		atomic_set(&data->dbfg_fail_count, 0);
+		return 0;
+	}
+
+	rv = tps_rd_power_path_status(dev, &pps);
+	if (rv) {
+		LOG_WRN("Failed to read Power Path Status (%d)", rv);
+		return rv;
+	}
+
+	if (pps.power_source != TPS_POWER_SOURCE_VBUS) {
+		if (pps.power_source == TPS_POWER_SOURCE_VIN_3V3) {
+			atomic_set(&data->dbfg_fail_count, 0);
+		}
+		return 0;
+	}
+
+	if (atomic_get(&data->dbfg_fail_count) >= TPS_DBFG_MAX_RETRIES) {
+		return 0;
+	}
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	rv = tps_xfer_reg(&config->i2c, REG_BOOT_FLAG,
+			  data->boot_flags_buf.raw_value,
+			  sizeof(data->boot_flags_buf), I2C_MSG_READ);
+	dead_battery = (rv == 0) &&
+		       (data->boot_flags_buf.dead_battery_flag != 0);
+	k_mutex_unlock(&data->lock);
+	if (rv) {
+		LOG_WRN("Failed to read Boot Flags (%d)", rv);
+		return rv;
+	}
+
+	if (!dead_battery) {
+		return 0;
+	}
+
+	LOG_INF("PDC in dead-battery mode with VIN_3V3 present; sending DBfg");
+	rv = run_task_sync(dev, COMMAND_TASK_DBFG, NULL, 0, 0, NULL);
+	if (rv) {
+		fails = atomic_inc(&data->dbfg_fail_count) + 1;
+		if (fails >= TPS_DBFG_MAX_RETRIES) {
+			LOG_ERR("Failed to clear Dead Battery Flag (%d); "
+				"giving up after %d attempts",
+				rv, TPS_DBFG_MAX_RETRIES);
+		} else {
+			LOG_ERR("Failed to clear Dead Battery Flag (%d)", rv);
+		}
+		return rv;
+	}
+
+	rv = tps_rd_power_path_status(dev, &pps);
+	if (rv == 0 && pps.power_source == TPS_POWER_SOURCE_VIN_3V3) {
+		atomic_set(&data->dbfg_fail_count, 0);
+		LOG_INF("DBfg complete; PDC power_source=%u (VIN_3V3)",
+			pps.power_source);
+	} else {
+		fails = atomic_inc(&data->dbfg_fail_count) + 1;
+		LOG_WRN("DBfg did not switch to VIN_3V3 (rv=%d, "
+			"power_source=%u, attempt %ld/%d)",
+			rv, rv == 0 ? pps.power_source : 0, (long)fails,
+			TPS_DBFG_MAX_RETRIES);
+	}
+
+	return 0;
+}
+
+void tps_health_start(void)
+{
+#ifdef CONFIG_TPS6699X_INTERRUPTS
+	const struct device *dev = DEVICE_DT_GET_ONE(ti_tps6699x);
+	struct tps6699x_data *data;
+	atomic_val_t prev;
+
+	if (!device_is_ready(dev)) {
+		return;
+	}
+
+	data = dev->data;
+	if (!atomic_cas(&data->health_started, 0, 1)) {
+		return;
+	}
+
+	do {
+		prev = atomic_get(&data->health_pause_cnt);
+		if (prev <= 0) {
+			return;
+		}
+	} while (!atomic_cas(&data->health_pause_cnt, prev, prev - 1));
+
+	if (prev == 1) {
+		k_work_reschedule(&data->health_work, K_NO_WAIT);
+	}
+#endif
+}
+
+void tps_health_pause(const struct device *dev)
+{
+#ifdef CONFIG_TPS6699X_INTERRUPTS
+	struct tps6699x_data *data;
+	struct k_work_sync sync;
+
+	if (!dev || !device_is_ready(dev)) {
+		return;
+	}
+
+	data = dev->data;
+	atomic_inc(&data->health_pause_cnt);
+	if (k_current_get() != k_work_queue_thread_get(&k_sys_work_q)) {
+		k_work_cancel_delayable_sync(&data->health_work, &sync);
+	} else {
+		k_work_cancel_delayable(&data->health_work);
+	}
+#else
+	ARG_UNUSED(dev);
+#endif
+}
+
+void tps_health_resume(const struct device *dev)
+{
+#ifdef CONFIG_TPS6699X_INTERRUPTS
+	struct tps6699x_data *data;
+	atomic_val_t prev;
+
+	if (!dev || !device_is_ready(dev)) {
+		return;
+	}
+
+	data = dev->data;
+	do {
+		prev = atomic_get(&data->health_pause_cnt);
+		if (prev <= 0) {
+			return;
+		}
+	} while (!atomic_cas(&data->health_pause_cnt, prev, prev - 1));
+
+	if (prev == 1) {
+		k_work_reschedule(&data->health_work,
+				  K_MSEC(TPS_HEALTH_POLL_MS));
+	}
+#else
+	ARG_UNUSED(dev);
+#endif
+}
+
+void tps_on_host_connected(void)
+{
+#ifdef CONFIG_TPS6699X_INTERRUPTS
+	const struct device *dev = DEVICE_DT_GET_ONE(ti_tps6699x);
+	struct tps6699x_data *data;
+
+	if (!device_is_ready(dev)) {
+		return;
+	}
+
+	data = dev->data;
+	atomic_set(&data->dbfg_fail_count, 0);
+	if (atomic_get(&data->health_pause_cnt) == 0) {
+		k_work_reschedule(&data->health_work, K_NO_WAIT);
+	}
+#endif
 }
 
 int tps_cmd_gaid(const struct device *dev, bool switch_banks)
@@ -619,9 +855,11 @@ int tps_cmd_gaid(const struct device *dev, bool switch_banks)
 	/*
 	 * GAID immediately cold-resets the TPS6699x MCU, making it unresponsive
 	 * on I2C for ~1-1.6s instead of clearing REG_COMMAND_FOR_I2C1 like
-	 * normal 4CC tasks. Write the command directly, wait for boot, poll
-	 * REG_MODE, and restore volatile interrupt/port configuration.
+	 * normal 4CC tasks. Pause health polling before acquiring the mutex,
+	 * write the command directly, wait for boot, poll REG_MODE, and
+	 * restore volatile interrupt/port configuration.
 	 */
+	tps_health_pause(dev);
 	sbu_mux_pdc_hold();
 
 	k_mutex_lock(&data->lock, K_FOREVER);
@@ -635,6 +873,7 @@ int tps_cmd_gaid(const struct device *dev, bool switch_banks)
 	if (ret) {
 		k_mutex_unlock(&data->lock);
 		sbu_mux_pdc_resume();
+		tps_health_resume(dev);
 		LOG_ERR("Cannot issue 'GAID' (%d)", ret);
 		return ret;
 	}
@@ -651,6 +890,7 @@ int tps_cmd_gaid(const struct device *dev, bool switch_banks)
 		if (k_uptime_get() > timeout) {
 			k_mutex_unlock(&data->lock);
 			sbu_mux_pdc_resume();
+			tps_health_resume(dev);
 			LOG_ERR("Timed out waiting for PDC after 'GAID' (%d)",
 				ret);
 			return ret ? ret : -ETIMEDOUT;
@@ -659,14 +899,17 @@ int tps_cmd_gaid(const struct device *dev, bool switch_banks)
 	}
 	k_mutex_unlock(&data->lock);
 
+#ifdef CONFIG_TPS6699X_INTERRUPTS
+	(void)tps_reinit_after_reset(dev);
+#else
 	if (data->forced_debug_accessory_mode != DEBUG_ACCESSORY_AUTO) {
 		tps_set_debug_accessory_mode(dev,
 					     data->forced_debug_accessory_mode);
 	}
-
-#ifdef CONFIG_TPS6699X_INTERRUPTS
-	tps_reinit_after_reset(dev);
 #endif
+
+	(void)tps_exit_dead_battery_if_ready(dev);
+	tps_health_resume(dev);
 
 	return 0;
 }
@@ -1166,25 +1409,31 @@ tps_handle_plug_insert_or_removal_charger(struct tps6699x_data *data)
 
 static void tps_irq_work_handler(struct k_work *work)
 {
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct tps6699x_data *data =
-		CONTAINER_OF(work, struct tps6699x_data, irq_work);
+		CONTAINER_OF(dwork, struct tps6699x_data, irq_work);
 	const struct device *dev = data->dev;
 	const struct tps6699x_config *config = dev->config;
 	union reg_interrupt irq_evt1 = { 0 };
 	union reg_interrupt irq_evt2 = { 0 };
-	int rv;
+	int rv1;
+	int rv2;
+	int clr1 = 0;
+	int clr2 = 0;
 	int i;
 	bool irq1_pending = false;
 	bool irq2_pending = false;
+	bool patch_loaded = false;
 
 	/* Read pending interrupt events for Port 1 (DUT) at address 0x20 */
 	k_mutex_lock(&data->lock, K_FOREVER);
-	rv = tps_read_reg_port(config, TPS_PORT_DUT,
-			       REG_INTERRUPT_EVENT_FOR_I2C1, irq_evt1.raw_value,
-			       sizeof(union reg_interrupt));
+	rv1 = tps_read_reg_port(config, TPS_PORT_DUT,
+				REG_INTERRUPT_EVENT_FOR_I2C1,
+				irq_evt1.raw_value,
+				sizeof(union reg_interrupt));
 	k_mutex_unlock(&data->lock);
-	if (rv) {
-		LOG_ERR("Read DUT IRQ events failed (%d)", rv);
+	if (rv1) {
+		LOG_ERR("Read DUT IRQ events failed (%d)", rv1);
 	} else {
 		for (i = 0; i < sizeof(union reg_interrupt); i++) {
 			if (irq_evt1.raw_value[i]) {
@@ -1196,12 +1445,13 @@ static void tps_irq_work_handler(struct k_work *work)
 
 	/* Read pending interrupt events for Port 2 (Charger) at address 0x24 */
 	k_mutex_lock(&data->lock, K_FOREVER);
-	rv = tps_read_reg_port(config, TPS_PORT_CHARGER,
-			       REG_INTERRUPT_EVENT_FOR_I2C1, irq_evt2.raw_value,
-			       sizeof(union reg_interrupt));
+	rv2 = tps_read_reg_port(config, TPS_PORT_CHARGER,
+				REG_INTERRUPT_EVENT_FOR_I2C1,
+				irq_evt2.raw_value,
+				sizeof(union reg_interrupt));
 	k_mutex_unlock(&data->lock);
-	if (rv) {
-		LOG_ERR("Read Charger IRQ events failed (%d)", rv);
+	if (rv2) {
+		LOG_ERR("Read Charger IRQ events failed (%d)", rv2);
 	} else {
 		for (i = 0; i < sizeof(union reg_interrupt); i++) {
 			if (irq_evt2.raw_value[i]) {
@@ -1212,70 +1462,156 @@ static void tps_irq_work_handler(struct k_work *work)
 	}
 
 	if (irq1_pending) {
-		LOG_INF("DUT IRQ Event: 0x%02x%02x%02x%02x (plug=%d, producer=%d, consumer=%d)",
+		LOG_INF("DUT IRQ Event: 0x%02x%02x%02x%02x b4=0x%02x b10=0x%02x "
+			"(plug=%d, producer=%d, consumer=%d, patch=%d)",
 			irq_evt1.raw_value[0], irq_evt1.raw_value[1],
 			irq_evt1.raw_value[2], irq_evt1.raw_value[3],
+			irq_evt1.raw_value[4], irq_evt1.raw_value[10],
 			irq_evt1.plug_insert_or_removal,
 			irq_evt1.new_contract_as_producer,
-			irq_evt1.new_contract_as_consumer);
+			irq_evt1.new_contract_as_consumer,
+			irq_evt1.patch_loaded);
 
 		/* Clear handled interrupts on Port 1 */
 		k_mutex_lock(&data->lock, K_FOREVER);
-		tps_write_reg_port(config, TPS_PORT_DUT,
-				   REG_INTERRUPT_CLEAR_FOR_I2C1,
-				   irq_evt1.raw_value,
-				   sizeof(union reg_interrupt));
+		clr1 = tps_write_reg_port(config, TPS_PORT_DUT,
+					  REG_INTERRUPT_CLEAR_FOR_I2C1,
+					  irq_evt1.raw_value,
+					  sizeof(union reg_interrupt));
 		k_mutex_unlock(&data->lock);
-
-		/*
-		 * Process Port 1 (DUT) Interrupts. Handle plug events before
-		 * new_contract so bypass_cycle_h2h() gates DUT mux OEs before
-		 * bypass_set_mode() runs and a simultaneous unplug skips
-		 * stale contract setup.
-		 */
-		if (irq_evt1.plug_insert_or_removal) {
-			tps_handle_plug_insert_or_removal_dut(data);
+		if (clr1) {
+			LOG_ERR("Clear DUT IRQ events failed (%d)", clr1);
 		}
-		if ((irq_evt1.new_contract_as_producer ||
-		     irq_evt1.new_contract_as_consumer) &&
-		    (!irq_evt1.plug_insert_or_removal || data->dut_connected)) {
-			tps_handle_new_contract_dut(data);
-		}
-		if (irq_evt1.device_incompatible_error) {
-			tps_handle_device_incompatible(data);
+		if (irq_evt1.patch_loaded) {
+			patch_loaded = true;
 		}
 	}
 
 	if (irq2_pending) {
-		LOG_INF("Charger IRQ Event: 0x%02x%02x%02x%02x (plug=%d, producer=%d, consumer=%d)",
+		LOG_INF("Charger IRQ Event: 0x%02x%02x%02x%02x b4=0x%02x "
+			"b10=0x%02x (plug=%d, producer=%d, consumer=%d, patch=%d)",
 			irq_evt2.raw_value[0], irq_evt2.raw_value[1],
 			irq_evt2.raw_value[2], irq_evt2.raw_value[3],
+			irq_evt2.raw_value[4], irq_evt2.raw_value[10],
 			irq_evt2.plug_insert_or_removal,
 			irq_evt2.new_contract_as_producer,
-			irq_evt2.new_contract_as_consumer);
+			irq_evt2.new_contract_as_consumer,
+			irq_evt2.patch_loaded);
 
 		/* Clear handled interrupts on Port 2 */
 		k_mutex_lock(&data->lock, K_FOREVER);
-		tps_write_reg_port(config, TPS_PORT_CHARGER,
-				   REG_INTERRUPT_CLEAR_FOR_I2C1,
-				   irq_evt2.raw_value,
-				   sizeof(union reg_interrupt));
+		clr2 = tps_write_reg_port(config, TPS_PORT_CHARGER,
+					  REG_INTERRUPT_CLEAR_FOR_I2C1,
+					  irq_evt2.raw_value,
+					  sizeof(union reg_interrupt));
 		k_mutex_unlock(&data->lock);
-
-		/* Process Port 2 (Charger) Interrupts */
-		if (irq_evt2.new_contract_as_producer ||
-		    irq_evt2.new_contract_as_consumer) {
-			tps_handle_new_contract_charger(data);
+		if (clr2) {
+			LOG_ERR("Clear Charger IRQ events failed (%d)", clr2);
 		}
-		if (irq_evt2.plug_insert_or_removal) {
-			tps_handle_plug_insert_or_removal_charger(data);
+		if (irq_evt2.patch_loaded) {
+			patch_loaded = true;
 		}
 	}
 
-	/* If IRQ is still asserted, re-submit work */
+	if (patch_loaded) {
+		/*
+		 * Asynchronous PDC reload/reset detected. Defer full state
+		 * restoration to health_work so mode readiness and pause state
+		 * (GAID/FWUP) are honored cleanly.
+		 */
+		LOG_WRN("PDC patch_loaded IRQ detected; scheduling recovery");
+		atomic_set(&data->reinit_pending, 1);
+		if (atomic_get(&data->health_pause_cnt) == 0) {
+			k_work_reschedule(&data->health_work, K_NO_WAIT);
+		}
+	} else {
+		if (irq1_pending) {
+			/*
+			 * Process Port 1 (DUT) Interrupts. Handle plug events
+			 * before new_contract so bypass_cycle_h2h() gates DUT
+			 * mux OEs before bypass_set_mode() runs and a
+			 * simultaneous unplug skips stale contract setup.
+			 */
+			if (irq_evt1.plug_insert_or_removal) {
+				tps_handle_plug_insert_or_removal_dut(data);
+			}
+			if ((irq_evt1.new_contract_as_producer ||
+			     irq_evt1.new_contract_as_consumer) &&
+			    (!irq_evt1.plug_insert_or_removal ||
+			     data->dut_connected)) {
+				tps_handle_new_contract_dut(data);
+			}
+			if (irq_evt1.device_incompatible_error) {
+				tps_handle_device_incompatible(data);
+			}
+		}
+
+		if (irq2_pending) {
+			/* Process Port 2 (Charger) Interrupts */
+			if (irq_evt2.new_contract_as_producer ||
+			    irq_evt2.new_contract_as_consumer) {
+				tps_handle_new_contract_charger(data);
+			}
+			if (irq_evt2.plug_insert_or_removal) {
+				tps_handle_plug_insert_or_removal_charger(data);
+			}
+		}
+	}
+
+	if (rv1 != 0 || rv2 != 0 || clr1 != 0 || clr2 != 0) {
+		if (data->irq_err_count < UINT8_MAX) {
+			data->irq_err_count++;
+		}
+		data->irq_burst_count = 0;
+
+		/*
+		 * I2C NACK (-ENXIO) often indicates a mid-runtime PDC POR
+		 * reset. Ensure health_work checks mode/masks promptly without
+		 * pushing back an already-sooner deadline.
+		 */
+		if (atomic_get(&data->health_pause_cnt) == 0) {
+			k_ticks_t rem = k_work_delayable_remaining_get(
+				&data->health_work);
+			if (!k_work_delayable_is_pending(&data->health_work) ||
+			    k_ticks_to_ms_floor64(rem) >
+				    TPS_HEALTH_ERR_KICK_MS) {
+				k_work_reschedule(
+					&data->health_work,
+					K_MSEC(TPS_HEALTH_ERR_KICK_MS));
+			}
+		}
+
+		if (gpio_pin_get_dt(&config->irq_gpio) > 0) {
+			uint32_t delay_ms =
+				MIN((uint32_t)data->irq_err_count *
+					    TPS_IRQ_ERR_BACKOFF_STEP_MS,
+				    TPS_IRQ_ERR_BACKOFF_MAX_MS);
+
+			k_work_reschedule(&data->irq_work, K_MSEC(delay_ms));
+		}
+		return;
+	}
+
+	data->irq_err_count = 0;
+
+	/* If IRQ is still asserted, re-schedule with burst cap / backoff */
 	if (gpio_pin_get_dt(&config->irq_gpio) > 0) {
-		LOG_DBG("IRQ still asserted, re-submitting work");
-		k_work_submit(&data->irq_work);
+		if ((irq1_pending || irq2_pending) &&
+		    data->irq_burst_count < TPS_IRQ_MAX_BURST) {
+			data->irq_burst_count++;
+			LOG_DBG("IRQ still asserted, re-scheduling work");
+			k_work_reschedule(&data->irq_work, K_NO_WAIT);
+		} else {
+			uint32_t delay_ms = (irq1_pending || irq2_pending) ?
+						    TPS_IRQ_BURST_YIELD_MS :
+						    TPS_IRQ_STUCK_BACKOFF_MS;
+
+			data->irq_burst_count = 0;
+			LOG_DBG("IRQ still asserted, yielding %u ms", delay_ms);
+			k_work_reschedule(&data->irq_work, K_MSEC(delay_ms));
+		}
+	} else {
+		data->irq_burst_count = 0;
 	}
 }
 
@@ -1284,7 +1620,7 @@ static void tps_irq_handler(const struct device *dev, struct gpio_callback *cb,
 {
 	struct tps6699x_data *data =
 		CONTAINER_OF(cb, struct tps6699x_data, irq_cb);
-	k_work_submit(&data->irq_work);
+	k_work_reschedule(&data->irq_work, K_NO_WAIT);
 }
 #endif
 
@@ -1759,59 +2095,113 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 SHELL_CMD_REGISTER(pdc, &sub_pdc_cmds, "PDC commands", NULL);
 
 #ifdef CONFIG_TPS6699X_INTERRUPTS
-static void tps_configure_irq_masks(const struct device *dev)
+static void tps_build_irq_mask(enum tps_port port, union reg_interrupt *mask)
 {
-	const struct tps6699x_config *cfg = dev->config;
-	struct tps6699x_data *data = dev->data;
-	union reg_interrupt irq_mask1 = { 0 };
-	union reg_interrupt irq_mask2 = { 0 };
-	int ret;
+	memset(mask, 0, sizeof(*mask));
+	mask->new_contract_as_producer = 1;
+	mask->new_contract_as_consumer = 1;
+	mask->plug_insert_or_removal = 1;
 
-	/* Unmask DUT interrupts (Port 1 / address 0x20) */
-	irq_mask1.new_contract_as_producer = 1;
-	irq_mask1.new_contract_as_consumer = 1;
-	irq_mask1.device_incompatible_error = 1;
-	irq_mask1.plug_insert_or_removal = 1;
-
-	k_mutex_lock(&data->lock, K_FOREVER);
-	ret = tps_write_reg_port(cfg, TPS_PORT_DUT, REG_INTERRUPT_MASK_FOR_I2C1,
-				 irq_mask1.raw_value,
-				 sizeof(union reg_interrupt));
-	k_mutex_unlock(&data->lock);
-
-	if (ret == 0) {
-		LOG_INF("TPS6699X DUT (Port 1) Interrupt Unmasked");
-	} else {
-		LOG_ERR("Failed to write DUT IRQ mask: %d", ret);
-	}
-
-	/* Unmask Charger interrupts (Port 2 / address 0x24) */
-	irq_mask2.new_contract_as_producer = 1;
-	irq_mask2.new_contract_as_consumer = 1;
-	irq_mask2.plug_insert_or_removal = 1;
-
-	k_mutex_lock(&data->lock, K_FOREVER);
-	ret = tps_write_reg_port(cfg, TPS_PORT_CHARGER,
-				 REG_INTERRUPT_MASK_FOR_I2C1,
-				 irq_mask2.raw_value,
-				 sizeof(union reg_interrupt));
-	k_mutex_unlock(&data->lock);
-
-	if (ret == 0) {
-		LOG_INF("TPS6699X Charger (Port 2) Interrupt Unmasked");
-	} else {
-		LOG_ERR("Failed to write Charger IRQ mask: %d", ret);
+	if (port == TPS_PORT_DUT) {
+		mask->device_incompatible_error = 1;
 	}
 }
 
-static void tps_reinit_after_reset(const struct device *dev)
+static bool tps_irq_mask_ok(enum tps_port port,
+			    const union reg_interrupt *actual)
+{
+	union reg_interrupt required;
+
+	tps_build_irq_mask(port, &required);
+	for (size_t i = 0; i < sizeof(union reg_interrupt); i++) {
+		if ((actual->raw_value[i] & required.raw_value[i]) !=
+		    required.raw_value[i]) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static int tps_configure_irq_masks(const struct device *dev)
+{
+	const struct tps6699x_config *cfg = dev->config;
+	struct tps6699x_data *data = dev->data;
+	union reg_interrupt patch_clr = { .patch_loaded = 1 };
+	union reg_interrupt irq_mask1;
+	union reg_interrupt irq_mask2;
+	int ret1;
+	int ret2;
+
+	tps_build_irq_mask(TPS_PORT_DUT, &irq_mask1);
+	tps_build_irq_mask(TPS_PORT_CHARGER, &irq_mask2);
+
+	/*
+	 * Clear any stale boot-time patch_loaded event on both ports before
+	 * configuring runtime interrupt masks. Note: TPS66994 APP1 firmware
+	 * (v20_0325_100W) ignores writes to patch_loaded (bit 80) in 0x16, so
+	 * we only write the operational mask bits and rely on periodic mask
+	 * verification (plus patch_loaded handling if ever raised).
+	 */
+	k_mutex_lock(&data->lock, K_FOREVER);
+	(void)tps_write_reg_port(cfg, TPS_PORT_DUT,
+				 REG_INTERRUPT_CLEAR_FOR_I2C1,
+				 patch_clr.raw_value,
+				 sizeof(union reg_interrupt));
+	(void)tps_write_reg_port(cfg, TPS_PORT_CHARGER,
+				 REG_INTERRUPT_CLEAR_FOR_I2C1,
+				 patch_clr.raw_value,
+				 sizeof(union reg_interrupt));
+	ret1 = tps_write_reg_port(cfg, TPS_PORT_DUT,
+				  REG_INTERRUPT_MASK_FOR_I2C1,
+				  irq_mask1.raw_value,
+				  sizeof(union reg_interrupt));
+	k_mutex_unlock(&data->lock);
+
+	if (ret1 == 0) {
+		LOG_INF("TPS6699X DUT (Port 1) Interrupt Unmasked");
+	} else {
+		LOG_ERR("Failed to write DUT IRQ mask: %d", ret1);
+	}
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	ret2 = tps_write_reg_port(cfg, TPS_PORT_CHARGER,
+				  REG_INTERRUPT_MASK_FOR_I2C1,
+				  irq_mask2.raw_value,
+				  sizeof(union reg_interrupt));
+	k_mutex_unlock(&data->lock);
+
+	if (ret2 == 0) {
+		LOG_INF("TPS6699X Charger (Port 2) Interrupt Unmasked");
+	} else {
+		LOG_ERR("Failed to write Charger IRQ mask: %d", ret2);
+	}
+
+	return ret1 ? ret1 : ret2;
+}
+
+static int tps_reinit_after_reset(const struct device *dev)
 {
 	struct tps6699x_data *data = dev->data;
 	union reg_status status_dut;
 	union reg_status status_chg;
+	bool was_dut_connected;
+	int mask_rv;
 
 	k_work_cancel_delayable(&data->re_enable_work);
-	tps_configure_irq_masks(dev);
+	atomic_set(&data->reinit_pending, 0);
+	atomic_set(&data->dbfg_fail_count, 0);
+	/*
+	 * Reset sbu_mux cached mux_en=0 and hold polling while restoring PDC
+	 * state across both GAID and asynchronous POR resets.
+	 */
+	sbu_mux_pdc_hold();
+	mask_rv = tps_configure_irq_masks(dev);
+
+	if (data->forced_debug_accessory_mode != DEBUG_ACCESSORY_AUTO) {
+		tps_set_debug_accessory_mode(dev,
+					     data->forced_debug_accessory_mode);
+	}
 
 	if (tps_rd_status_port(dev, TPS_PORT_CHARGER, &status_chg) == 0) {
 		data->charger_connected = (status_chg.plug_present != 0);
@@ -1819,6 +2209,7 @@ static void tps_reinit_after_reset(const struct device *dev)
 	if (tps_rd_status_port(dev, TPS_PORT_DUT, &status_dut) == 0) {
 		uint32_t pdo = 0;
 
+		was_dut_connected = data->dut_connected;
 		data->dut_connected = (status_dut.plug_present != 0);
 		if (data->dut_connected) {
 			tps_handle_plug_insert_or_removal_dut(data);
@@ -1826,10 +2217,122 @@ static void tps_reinit_after_reset(const struct device *dev)
 			    pdo != 0) {
 				tps_handle_new_contract_dut(data);
 			}
+		} else {
+			if (was_dut_connected) {
+				k_mutex_lock(&data->lock, K_FOREVER);
+				data->dut_desired_role = TPS_PD_DATA_ROLE_UFP;
+				k_mutex_unlock(&data->lock);
+				bypass_set_mode(BYPASS_MODE_H2H);
+			}
+			sbu_mux_pdc_resume();
 		}
 	}
 	tps_update_leds(data);
-	k_work_submit(&data->irq_work);
+	k_work_reschedule(&data->irq_work, K_NO_WAIT);
+
+	return mask_rv;
+}
+
+static void tps_health_work_handler(struct k_work *work)
+{
+	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+	struct tps6699x_data *data =
+		CONTAINER_OF(dwork, struct tps6699x_data, health_work);
+	const struct device *dev = data->dev;
+	const struct tps6699x_config *cfg = dev->config;
+	union reg_mode mode;
+	union reg_interrupt mask1 = { 0 };
+	union reg_interrupt mask2 = { 0 };
+	uint32_t next_delay_ms = TPS_HEALTH_POLL_MS;
+	int rv1;
+	int rv2;
+
+	if (atomic_get(&data->health_pause_cnt) > 0) {
+		return;
+	}
+
+	rv1 = tps_rd_mode(dev, &mode);
+	if (rv1 != 0) {
+		if (rv1 != data->last_health_err) {
+			LOG_WRN("PDC health: Mode read failed (%d)", rv1);
+			data->last_health_err = rv1;
+			data->last_health_mode = 0;
+		}
+		next_delay_ms = TPS_HEALTH_RETRY_MS;
+		goto reschedule;
+	}
+
+	data->last_health_err = 0;
+	uint32_t mode_val = sys_get_le32(mode.data);
+
+	if (mode_val == REG_MODE_F211) {
+		data->last_health_mode = mode_val;
+		goto reschedule;
+	}
+
+	if (!tps_mode_is_operational(&mode)) {
+		if (mode_val != data->last_health_mode) {
+			LOG_WRN("PDC health: Mode not ready (%c%c%c%c)",
+				mode.data[0], mode.data[1], mode.data[2],
+				mode.data[3]);
+			data->last_health_mode = mode_val;
+		}
+		next_delay_ms = TPS_HEALTH_RETRY_MS;
+		goto reschedule;
+	}
+
+	if (data->last_health_mode != 0 &&
+	    data->last_health_mode != REG_MODE_F211) {
+		LOG_INF("PDC health: Mode operational (%c%c%c%c)", mode.data[0],
+			mode.data[1], mode.data[2], mode.data[3]);
+	}
+	data->last_health_mode = 0;
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+	rv1 = tps_read_reg_port(cfg, TPS_PORT_DUT, REG_INTERRUPT_MASK_FOR_I2C1,
+				mask1.raw_value, sizeof(union reg_interrupt));
+	rv2 = tps_read_reg_port(cfg, TPS_PORT_CHARGER,
+				REG_INTERRUPT_MASK_FOR_I2C1, mask2.raw_value,
+				sizeof(union reg_interrupt));
+	k_mutex_unlock(&data->lock);
+
+	if (rv1 != 0 || rv2 != 0) {
+		LOG_WRN("PDC health: Mask read failed (p1=%d, p2=%d)", rv1,
+			rv2);
+		next_delay_ms = TPS_HEALTH_RETRY_MS;
+		goto reschedule;
+	}
+
+	bool reinit_req = atomic_get(&data->reinit_pending) != 0;
+
+	if (reinit_req || !tps_irq_mask_ok(TPS_PORT_DUT, &mask1) ||
+	    !tps_irq_mask_ok(TPS_PORT_CHARGER, &mask2)) {
+		LOG_WRN("PDC reset/mask wipe detected (pending=%d, "
+			"p1=%02x%02x, p2=%02x%02x); restoring state",
+			reinit_req, mask1.raw_value[0], mask1.raw_value[1],
+			mask2.raw_value[0], mask2.raw_value[1]);
+		atomic_set(&data->reinit_pending, 0);
+		if (tps_reinit_after_reset(dev) != 0) {
+			next_delay_ms = TPS_HEALTH_RETRY_MS;
+		}
+	}
+
+	if (atomic_get(&data->health_pause_cnt) > 0) {
+		return;
+	}
+
+	(void)tps_exit_dead_battery_if_ready(dev);
+
+	if (gpio_pin_get_dt(&cfg->irq_gpio) > 0 &&
+	    !k_work_delayable_is_pending(&data->irq_work)) {
+		LOG_WRN("PDC health: IRQ line asserted while idle; kicking handler");
+		k_work_schedule(&data->irq_work, K_NO_WAIT);
+	}
+
+reschedule:
+	if (atomic_get(&data->health_pause_cnt) == 0) {
+		k_work_reschedule(&data->health_work, K_MSEC(next_delay_ms));
+	}
 }
 
 static int tps_init_interrupt(const struct device *dev)
@@ -1838,8 +2341,9 @@ static int tps_init_interrupt(const struct device *dev)
 	struct tps6699x_data *data = dev->data;
 	int ret;
 
-	/* Initialize IRQ work */
-	k_work_init(&data->irq_work, tps_irq_work_handler);
+	/* Initialize IRQ and health works */
+	k_work_init_delayable(&data->irq_work, tps_irq_work_handler);
+	k_work_init_delayable(&data->health_work, tps_health_work_handler);
 
 	/* Initialize re-enable work */
 	k_work_init_delayable(&data->re_enable_work,
@@ -1872,7 +2376,7 @@ static int tps_init_interrupt(const struct device *dev)
 		return ret;
 	}
 
-	tps_configure_irq_masks(dev);
+	(void)tps_configure_irq_masks(dev);
 
 	return 0;
 }
@@ -1894,6 +2398,18 @@ static int tps6699x_init(const struct device *dev)
 	data->charger_connected = false;
 	data->dut_desired_role = TPS_PD_DATA_ROLE_UFP;
 	data->pendrive_dut_active = false;
+	atomic_set(&data->dbfg_fail_count, 0);
+#ifdef CONFIG_TPS6699X_INTERRUPTS
+	/* Start paused until main() finishes adcs_init() and calls
+	 * tps_health_start(). */
+	atomic_set(&data->health_pause_cnt, 1);
+	atomic_set(&data->health_started, 0);
+	atomic_set(&data->reinit_pending, 0);
+	data->last_health_mode = 0;
+	data->last_health_err = 0;
+	data->irq_err_count = 0;
+	data->irq_burst_count = 0;
+#endif
 
 	if (!i2c_is_ready_dt(&cfg->i2c)) {
 		LOG_ERR("I2C bus not ready");
@@ -1957,8 +2473,15 @@ static int tps6699x_init(const struct device *dev)
 	if (data->dut_connected || data->charger_connected ||
 	    gpio_pin_get_dt(&cfg->irq_gpio) > 0) {
 		LOG_INF("Scheduling initial PDC work handler");
-		k_work_submit(&data->irq_work);
+		k_work_reschedule(&data->irq_work, K_NO_WAIT);
 	}
+
+	/*
+	 * Periodic PDC health monitoring stays paused (health_pause_cnt == 1)
+	 * until main() calls tps_health_start() after adcs_init(), so
+	 * tps_vin_3v3_present() never reads Host VBUS before ADC channels are
+	 * set up (even if an early patch_loaded IRQ fires during boot).
+	 */
 #endif
 
 #ifdef CONFIG_PDC_DEBUG

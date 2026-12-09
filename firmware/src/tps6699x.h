@@ -281,4 +281,34 @@ void tps_decode_identity(const union reg_rx_identity_sop *rx_id,
  */
 int tps_dut_set_pendrive_mode(const struct device *dev, bool active);
 
+/**
+ * @brief Notify PDC driver that USB Host power (PP5000 / PP3300) is connected.
+ *
+ * Non-blocking: schedules an immediate check to exit TPS66994 dead-battery
+ * mode ('DBfg') so the controller switches from VBUS to VIN_3V3 cleanly.
+ */
+void tps_on_host_connected(void);
+
+/**
+ * @brief Start periodic PDC health monitoring after ADCs are initialized.
+ *
+ * Releases the initial boot-time health pause so health_work can safely read
+ * Host VBUS via adc_ch_read(). Safe no-op if the PDC device is not ready or
+ * if already started.
+ */
+void tps_health_start(void);
+
+/**
+ * @brief Pause periodic PDC health monitoring during GAID or FWUP.
+ *
+ * Refcounted; must be paired with tps_health_resume(). Must not be called
+ * while holding the TPS6699x driver mutex.
+ */
+void tps_health_pause(const struct device *dev);
+
+/**
+ * @brief Resume periodic PDC health monitoring after GAID or FWUP.
+ */
+void tps_health_resume(const struct device *dev);
+
 #endif /* ZEPHYR_DRIVERS_USBC_TPS6699X_H_ */

@@ -8,6 +8,7 @@
 #ifdef CONFIG_MAUI_HOST_MUX
 #include "host_mux.h"
 #endif
+#include "tps6699x.h"
 #include "usb_init.h"
 
 #ifdef CONFIG_MAUI_HEALTH
@@ -21,6 +22,7 @@
 #endif
 
 #include <zephyr/device.h>
+#include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -54,6 +56,12 @@ int main(void)
 		LOG_ERR("Failed to initialize ADCs (err %d)", ret);
 		led_set_pattern(LED_GREEN, LED_PATTERN_BLINK_FAST);
 	}
+
+#if DT_HAS_COMPAT_STATUS_OKAY(ti_tps6699x)
+	/* Reads Host VBUS via ADC in tps_vin_3v3_present(), so start after
+	 * adcs_init(). */
+	tps_health_start();
+#endif
 
 #ifdef CONFIG_MAUI_HOST_MUX
 	/* Polls the Host CC/VBUS ADC channels, so only after adcs_init(). */

@@ -6,6 +6,7 @@
 #include "adc.h"
 #include "gpio.h"
 #include "host_mux.h"
+#include "tps6699x.h"
 
 #ifdef CONFIG_MAUI_HOST_MUX_HUB_REENUM
 #include "bypass.h"
@@ -23,6 +24,7 @@
 #include <errno.h>
 #include <stdbool.h>
 
+#include <zephyr/devicetree.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/shell/shell.h>
@@ -361,6 +363,9 @@ static void host_mux_apply_state(struct host_mux_data *data,
 				data, sel,
 				"Hub reset: orientation changed without disconnect");
 		}
+#if DT_HAS_COMPAT_STATUS_OKAY(ti_tps6699x)
+		tps_on_host_connected();
+#endif
 		break;
 	}
 	case STATE_DISCONNECTED:
@@ -395,12 +400,18 @@ static void host_mux_apply_state(struct host_mux_data *data,
 		gpio_set(GPIO_USB3_MUX_HOST_OE_R_L, 1); /* Enable Output */
 		gpio_set(GPIO_HUB_RESET_L, 0); /* Take Hub out of reset */
 		LOG_INF("Connected Normal (CC1)");
+#if DT_HAS_COMPAT_STATUS_OKAY(ti_tps6699x)
+		tps_on_host_connected();
+#endif
 		break;
 	case STATE_CONNECTED_FLIP:
 		gpio_set(GPIO_USB3_MUX_HOST_SEL_R, MUX_SEL_FLIP);
 		gpio_set(GPIO_USB3_MUX_HOST_OE_R_L, 1); /* Enable Output */
 		gpio_set(GPIO_HUB_RESET_L, 0); /* Take Hub out of reset */
 		LOG_INF("Connected Flip (CC2)");
+#if DT_HAS_COMPAT_STATUS_OKAY(ti_tps6699x)
+		tps_on_host_connected();
+#endif
 		break;
 	case STATE_DISCONNECTED:
 	default:

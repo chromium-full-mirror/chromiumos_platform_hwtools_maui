@@ -129,6 +129,16 @@ enum px_ext_vbus_sw {
 };
 
 /**
+ * @brief Active controller power source (REG_POWER_PATH_STATUS bits 39:38)
+ */
+enum tps_power_source {
+	TPS_POWER_SOURCE_NONE = 0,
+	TPS_POWER_SOURCE_VIN_3V3 = 1,
+	TPS_POWER_SOURCE_VBUS = 2,
+	TPS_POWER_SOURCE_RESERVED = 3,
+};
+
+/**
  * @brief Chip operating modes
  */
 enum tps_mode {
@@ -140,6 +150,12 @@ enum tps_mode {
 	REG_MODE_APP0 = 0x30505041,
 	/** Flash code running post-appconfig */
 	REG_MODE_APP1 = 0x31505041,
+	/** Flash code running in disconnect mode (pre-appconfig) */
+	REG_MODE_DSC0 = 0x30435344,
+	/** Flash code running in disconnect mode (post-appconfig) */
+	REG_MODE_DSC1 = 0x31435344,
+	/** Flash code running in disconnect mode (space-padded) */
+	REG_MODE_DSC = 0x20435344,
 	/** Flash code is waiting for power */
 	REG_MODE_WTPR = 0x52505457,
 };
@@ -200,6 +216,8 @@ enum command_task {
 	COMMAND_TASK_TFUQ = TASK_TO_UINT32('T', 'F', 'U', 'q'),
 	/* Abort current task */
 	COMMAND_TASK_ABRT = TASK_TO_UINT32('A', 'B', 'R', 'T'),
+	/* Clear Dead Battery Flag */
+	COMMAND_TASK_DBFG = TASK_TO_UINT32('D', 'B', 'f', 'g'),
 	/* Start discovery process */
 	COMMAND_TASK_AMDS = TASK_TO_UINT32('A', 'M', 'D', 's'),
 	/* SBUd command */
@@ -395,6 +413,7 @@ union reg_interrupt {
 	} __packed;
 	uint8_t raw_value[11];
 };
+BUILD_ASSERT(sizeof(union reg_interrupt) == 11);
 
 /**
  * @brief 4.20 Status Register (Offset = 0x1a)
@@ -433,6 +452,33 @@ union reg_status {
 };
 
 /**
+ * @brief 4.28 Power Path Status Register (Offset = 0x26)
+ */
+union reg_power_path_status {
+	struct {
+		uint32_t pa_vconn_sw : 2;
+		uint32_t pb_vconn_sw : 2;
+		uint32_t reserved0 : 2;
+		uint32_t pa_int_vbus_sw : 3;
+		uint32_t pb_int_vbus_sw : 3;
+		uint32_t pa_ext_vbus_sw : 3;
+		uint32_t pb_ext_vbus_sw : 3;
+		uint32_t reserved1 : 10;
+		uint32_t pa_int_vbus_sw_oc : 1;
+		uint32_t pb_int_vbus_sw_oc : 1;
+		uint32_t reserved2 : 2;
+
+		uint8_t reserved3 : 2;
+		uint8_t pa_vconn_sw_oc : 1;
+		uint8_t pb_vconn_sw_oc : 1;
+		uint8_t reserved4 : 2;
+		uint8_t power_source : 2;
+	} __packed;
+	uint8_t raw_value[5];
+};
+BUILD_ASSERT(sizeof(union reg_power_path_status) == 5);
+
+/**
  * @brief 4.26 Port Configuration Register (Offset = 0x28)
  */
 union reg_port_config {
@@ -445,6 +491,49 @@ union reg_port_config {
 	} __packed;
 	uint8_t raw_value[8];
 };
+
+/**
+ * @brief 4.32 Boot Flags Register (Offset = 0x2d)
+ */
+union reg_boot_flags {
+	struct {
+		uint8_t boot_state : 4;
+		uint8_t reserved0 : 4;
+		uint8_t reserved1[7];
+		uint8_t total_num_ports : 2;
+		uint8_t is_ext_pp_present : 1;
+		uint8_t reserved2 : 5;
+		uint8_t reserved3[7];
+
+		/* Byte 16 */
+		uint8_t dead_battery_flag : 1;
+		uint8_t db_portb_power_provider : 1;
+		uint8_t db_porta_power_provider : 1;
+		uint8_t porta_sink_switch : 1;
+		uint8_t portb_sink_switch : 1;
+		uint8_t reserved4 : 3;
+		uint8_t reserved5[3];
+		uint8_t porta_i2c1_trgt_addr : 8;
+		uint8_t portb_i2c1_trgt_addr : 8;
+		uint8_t porta_i2c2_trgt_addr : 8;
+		uint8_t portb_i2c2_trgt_addr : 8;
+		uint8_t porta_i2c4_trgt_addr : 8;
+		uint8_t portb_i2c4_trgt_addr : 8;
+		uint8_t reserved6[2];
+		uint8_t active_bank : 2;
+		uint8_t bank0_valid : 1;
+		uint8_t bank1_valid : 1;
+		uint8_t reserved7 : 4;
+		uint8_t reserved8[3];
+		uint8_t bank0_fw_version[4];
+		uint8_t bank1_fw_version[4];
+		uint8_t adc_in_value[2];
+		uint8_t adc_in_index[2];
+		uint8_t reserved9[8];
+	} __packed;
+	uint8_t raw_value[52];
+};
+BUILD_ASSERT(sizeof(union reg_boot_flags) == 52);
 
 /**
  * @brief 4.49 Received SOP Identity Data Object Register (Offset = 48h)
