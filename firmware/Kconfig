@@ -10,6 +10,22 @@ config TPS6699X_INTERRUPTS
 	bool "Enable TPS6699X interrupt handling"
 	default n
 
+config TPS6699X_PROBE_RETRIES
+	int "TPS6699X I2C probe attempts at init (100 ms apart)"
+	range 1 100
+	default 20
+	help
+	  The PDC is probed immediately at init and, if it does not answer,
+	  retried every 100 ms up to this many attempts in total, so a board
+	  without a populated PDC only waits for the retry window.
+
+	  The TPS66994 can take ~1-1.6 s after a cold reset before it answers
+	  on I2C. 20 attempts (~1.9 s window) cover that for MSPM0 boards and
+	  an IT82002 image without bootloaders, which reach POST_KERNEL 1-2 ms
+	  after power-up, and for the App behind the RO/RW Bootloaders, which
+	  starts ~0.75 s after power-up. When the PDC answers the first probe
+	  the window costs nothing.
+
 choice SBU_MUX_TYPE
 	bool "Type of mux for SBU lanes"
 

@@ -5,9 +5,11 @@
 
 #include "bootutil/boot_hooks.h"
 #include "bootutil/bootutil.h"
+#include "bootutil/bootutil_public.h"
 #include "bootutil/fault_injection_hardening.h"
 #include "bootutil/image.h"
 #include "flash_map_backend/flash_map_backend.h"
+#include "sysflash/sysflash.h"
 
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
@@ -463,10 +465,31 @@ int boot_read_image_header_hook(int img_index, int slot,
 	return BOOT_HOOK_REGULAR;
 }
 
+/*
+ * Called before an image is validated, on the boot path and in serial
+ * recovery (image list and image state). With
+ * CONFIG_BOOT_IMG_HASH_DIRECTLY_ON_STORAGE the hash reads the memory-mapped
+ * flash for the size in the header, without the bounds check
+ * flash_area_read() would do, and serial recovery only checks the header
+ * magic. Reject a header whose size does not fit its slot, in every slot
+ * this stage knows (the RO Bootloader also lists the App slot).
+ */
 fih_ret boot_image_check_hook(int img_index, int slot)
 {
-	ARG_UNUSED(img_index);
-	ARG_UNUSED(slot);
+	const struct flash_area *fa;
+	struct image_header hdr;
+	int fa_id;
+	int rc;
+
+	fa_id = flash_area_id_from_multi_image_slot(img_index, slot);
+	if (fa_id < 0 || flash_area_open(fa_id, &fa) != 0) {
+		FIH_RET(FIH_FAILURE);
+	}
+	rc = boot_image_load_header(fa, &hdr);
+	flash_area_close(fa);
+	if (rc != 0) {
+		FIH_RET(FIH_FAILURE);
+	}
 	FIH_RET(FIH_BOOT_HOOK_REGULAR);
 }
 

@@ -36,8 +36,7 @@
 #define TPS_GAID_POLL_TIMEOUT_MS 2000
 #define TPS_DR_SWAP_POLL_ATTEMPTS 10
 #define TPS_DR_SWAP_POLL_DELAY_MS 50
-#define TPS_BOOT_DELAY_MS 500
-#define TPS_PROBE_RETRIES 5
+#define TPS_PROBE_RETRIES CONFIG_TPS6699X_PROBE_RETRIES
 #define TPS_PROBE_RETRY_DELAY_MS 100
 
 /** Split streaming transfers down into chunks of this size for more manageable
@@ -1909,13 +1908,11 @@ static int tps6699x_init(const struct device *dev)
 	int ret = 0;
 
 	/*
-	 * Robustness delay: give the TPS6699x time to boot from SPI flash
-	 * before probing over I2C (MSPM0 reaches POST_KERNEL in ~1-2 ms on
-	 * cold boot, before the PDC is ready to ACK).
+	 * Probe PDC over I2C before enabling GPIO IRQs. Try immediately and
+	 * only wait if it does not answer yet: the TPS6699x may still be
+	 * booting from SPI flash on a cold boot (MSPM0 reaches POST_KERNEL in
+	 * ~1-2 ms), see CONFIG_TPS6699X_PROBE_RETRIES.
 	 */
-	k_msleep(TPS_BOOT_DELAY_MS);
-
-	/* Probe PDC over I2C with bounded retries before enabling GPIO IRQs */
 	for (int attempt = 0; attempt < TPS_PROBE_RETRIES; attempt++) {
 		ret = tps_rd_status_port(dev, TPS_PORT_DUT, &status_dut);
 		if (ret == 0) {
