@@ -111,6 +111,19 @@ config MAUI_HEALTH
 	  Only maui_v1p2_it82002 has the BBRAM and the 3-stage bootloader chain
 	  this depends on; the MSPM0 boards fall back to sys_reboot().
 
+config MAUI_USB_ENABLE_DELAY_MS
+	int "Delay between USB device init and enable (ms)"
+	range 0 5000
+	default 0 if SOC_IT82002AW
+	default 250
+	help
+	  Keeps the USB device detached for this long after the UDC is
+	  initialised, so the host notices a disconnect when the MCU restarts
+	  quickly with USB still attached (MSPM0 boots its single image within
+	  milliseconds). On IT82002 every reboot is a hardware reset that drops
+	  D+ immediately, and the RO and RW Bootloaders run for hundreds of ms
+	  before the App, so no extra delay is needed.
+
 config MAUI_NVS_STORAGE
 	bool "NVS-backed persistent storage (serial number, boot target)"
 	default y if SOC_IT82002AW

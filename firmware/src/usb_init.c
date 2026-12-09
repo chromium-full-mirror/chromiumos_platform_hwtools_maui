@@ -85,9 +85,12 @@ int init_usb(void)
 		return ret;
 	}
 
-	/* Wait 250ms after UDC init to ensure host registers disconnect on warm
-	 * reboots */
-	k_msleep(250);
+	/* Stay detached long enough for the host to register a disconnect on
+	 * warm reboots, see CONFIG_MAUI_USB_ENABLE_DELAY_MS.
+	 */
+	if (CONFIG_MAUI_USB_ENABLE_DELAY_MS > 0) {
+		k_msleep(CONFIG_MAUI_USB_ENABLE_DELAY_MS);
+	}
 
 	ret = usbd_enable(&sample_usbd);
 	if (ret) {
