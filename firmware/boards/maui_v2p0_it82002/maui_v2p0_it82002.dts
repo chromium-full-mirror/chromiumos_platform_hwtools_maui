@@ -223,10 +223,12 @@
 
 		ec_bsl_invoke: ec_bsl_invoke {
 			/*
-			 * Pin F2: GPJ6 -> EC_BSL_INVOKE.
-			 * Monitor only ('gpio get ec_bsl_invoke'); nothing acts on
-			 * it, and the bootloaders do not use it for recovery entry.
-			 * No internal pull, so the board net is read as-is.
+			 * Pin F2: GPJ6 -> EC_BSL_INVOKE (active-high SW2,
+			 * external 47k pull-down R150 + 10 nF C134).
+			 * Sampled by the RO Bootloader at boot to stay in RO
+			 * USB serial recovery (CONFIG_MAUI_RO_BSL_RECOVERY);
+			 * monitor only in the App ('gpio get ec_bsl_invoke')
+			 * with no internal pull so the board net is read as-is.
 			 */
 			gpios = <&gpioj 6 (GPIO_INPUT | GPIO_ACTIVE_HIGH)>;
 		};

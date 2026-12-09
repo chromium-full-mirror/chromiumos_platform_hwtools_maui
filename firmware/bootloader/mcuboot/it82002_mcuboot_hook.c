@@ -24,7 +24,7 @@
 #endif
 #include <zephyr/drivers/bbram.h>
 #include <zephyr/drivers/flash.h>
-#ifdef CONFIG_MAUI_EARLY_HOSTMUX
+#if defined(CONFIG_MAUI_EARLY_HOSTMUX) || defined(CONFIG_MAUI_RO_BSL_RECOVERY)
 #include <zephyr/drivers/gpio.h>
 #endif
 #include <zephyr/kernel.h>
@@ -73,6 +73,12 @@
 /* One-shot marker for the stale-EPLR recovery below. */
 #define BBRAM_OFFSET_EPLR_RETRY 12
 #define BBRAM_EPLR_RETRY_MAGIC 0x45504C52UL /* 'EPLR' */
+/* Offsets 16..35 are owned by the RW early host-mux record (HMX_BBRAM_*). */
+/* Last reason the RO Bootloader entered serial recovery (diagnostic only). */
+#define BBRAM_OFFSET_RO_RECOVERY_REASON 36
+#define RO_RECOVERY_REASON_FORCE 0x46524352UL /* 'FRCR' (BBRAM/NVS target) */
+#define RO_RECOVERY_REASON_BSL 0x42534C49UL /* 'BSLI' (EC_BSL_INVOKE held) */
+#define RO_RECOVERY_REASON_CRASH 0x43525348UL /* 'CRSH' (crashloop >= 4) */
 
 #define BOOT_TARGET_NORMAL 0x00000000UL
 #define BOOT_TARGET_FORCE_RO 0x524F4254UL /* 'ROBT' */
@@ -785,6 +791,81 @@ static bool check_nvs_force_ro_fallback(void)
 #endif
 	return false;
 }
+
+#if defined(CONFIG_MAUI_RO_BSL_RECOVERY)
+#if !DT_NODE_HAS_PROP(DT_NODELABEL(ec_bsl_invoke), gpios)
+#error "CONFIG_MAUI_RO_BSL_RECOVERY requires the ec_bsl_invoke devicetree node"
+#endif
+
+/*
+ * Debounce parameters for EC_BSL_INVOKE (GPJ6, active-high SW2).
+ *
+ * Maui v1.2 (proto & MP) and v2.0 fit an external 47 kOhm pull-down (R150)
+ * and 10 nF capacitor (C134, tau ~0.5 ms), with SW2 pulling GPJ6 to
+ * PP3300_EC through 100 Ohm (R147). The IT82002 eval board may leave GPJ6
+ * floating, so enable the internal pull-down while sampling and wait
+ * BSL_SETTLE_US for any stray charge to bleed off. Every sample must read
+ * high to enter RO recovery; the first 0 exits immediately so a normal boot
+ * pays only the settle delay (~1 ms).
+ */
+#define BSL_SETTLE_US 1000U
+#define BSL_SAMPLE_INTERVAL_US 2000U
+#define BSL_DEBOUNCE_SAMPLES 5
+
+BUILD_ASSERT((DT_GPIO_FLAGS(DT_NODELABEL(ec_bsl_invoke), gpios) &
+	      GPIO_ACTIVE_LOW) == 0,
+	     "ec_bsl_invoke must be active-high (internal pull-down is used)");
+
+static const struct gpio_dt_spec bsl_invoke = {
+	.port = DEVICE_DT_GET(DT_GPIO_CTLR(DT_NODELABEL(ec_bsl_invoke), gpios)),
+	.pin = DT_GPIO_PIN(DT_NODELABEL(ec_bsl_invoke), gpios),
+	.dt_flags = (gpio_dt_flags_t)(DT_GPIO_FLAGS(DT_NODELABEL(ec_bsl_invoke),
+						    gpios) &
+				      GPIO_ACTIVE_LOW),
+};
+
+static bool ro_bsl_invoke_held(void)
+{
+	bool held = true;
+
+	if (!gpio_is_ready_dt(&bsl_invoke)) {
+		return false;
+	}
+
+	/*
+	 * Enable the internal pull-down so a floating pin (e.g. eval board)
+	 * never traps the unit in RO recovery. On Maui boards this sits in
+	 * parallel with the external 47 kOhm pull-down; SW2's 100 Ohm pull-up
+	 * overrides both when pressed.
+	 */
+	if (gpio_pin_configure_dt(&bsl_invoke, GPIO_INPUT | GPIO_PULL_DOWN) !=
+	    0) {
+		return false;
+	}
+
+	k_busy_wait(BSL_SETTLE_US);
+
+	for (int i = 0; i < BSL_DEBOUNCE_SAMPLES; i++) {
+		if (gpio_pin_get_dt(&bsl_invoke) <= 0) {
+			held = false;
+			break;
+		}
+		if (i + 1 < BSL_DEBOUNCE_SAMPLES) {
+			k_busy_wait(BSL_SAMPLE_INTERVAL_US);
+		}
+	}
+
+	/* Restore plain input (no internal pull) to match board DTS / reset. */
+	(void)gpio_pin_configure_dt(&bsl_invoke, GPIO_INPUT);
+
+	return held;
+}
+#else
+static inline bool ro_bsl_invoke_held(void)
+{
+	return false;
+}
+#endif /* CONFIG_MAUI_RO_BSL_RECOVERY */
 #endif
 
 /* MCUboot Image Access Hooks (enabled via CONFIG_BOOT_IMAGE_ACCESS_HOOKS=y) */
@@ -1014,9 +1095,16 @@ fih_ret boot_go_hook(struct boot_rsp *rsp)
 
 #if defined(MAUI_RO_BOOTLOADER)
 	bool nvs_triggered = check_nvs_force_ro_fallback();
+	bool force_ro = (boot_target == BOOT_TARGET_FORCE_RO) || nvs_triggered;
+	bool bsl_triggered = !force_ro && ro_bsl_invoke_held();
 
-	if (boot_target == BOOT_TARGET_FORCE_RO || nvs_triggered) {
+	if (force_ro || bsl_triggered) {
+		uint32_t reason = bsl_triggered ? RO_RECOVERY_REASON_BSL :
+						  RO_RECOVERY_REASON_FORCE;
+
 		reset_bbram_boot_state(bbram_dev);
+		(void)bbram_write(bbram_dev, BBRAM_OFFSET_RO_RECOVERY_REASON,
+				  sizeof(reason), (const uint8_t *)&reason);
 		/*
 		 * RO serial recovery may reflash the RW Bootloader and the App,
 		 * but never the RO Bootloader itself. Freeze at EWPR0..2 so
@@ -1044,7 +1132,11 @@ fih_ret boot_go_hook(struct boot_rsp *rsp)
 	if (next_cnt >= RO_CRASHLOOP_THRESHOLD) {
 		/* Reached 4 consecutive reboots without OS stabilization -> RO
 		 * Recovery! */
+		uint32_t reason = RO_RECOVERY_REASON_CRASH;
+
 		reset_bbram_boot_state(bbram_dev);
+		(void)bbram_write(bbram_dev, BBRAM_OFFSET_RO_RECOVERY_REASON,
+				  sizeof(reason), (const uint8_t *)&reason);
 		it82002_flash_protect_and_lock(EWPR_REGS_RO_BOOTLOADER);
 		it82002_prepare_usb_serial_descriptor();
 		FIH_RET(FIH_FAILURE);

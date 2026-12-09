@@ -71,7 +71,7 @@ bootloader from RO, then reflash the App from RW.
 ```mermaid
 flowchart TD
     POR["Reset / power-on"] --> RO["RO bootloader"]
-    RO -->|"BBRAM = FORCE_RO<br/>or crashloop >= 4"| ROARM["arm EWPR0..2<br/>+ freeze (EPLR)"]
+    RO -->|"BBRAM = FORCE_RO,<br/>BSL_INVOKE held,<br/>or crashloop >= 4"| ROARM["arm EWPR0..2<br/>+ freeze (EPLR)"]
     ROARM --> ROREC["RO serial recovery<br/>'Maui RO Bootloader'"]
     RO -->|"otherwise"| RWARM["arm EWPR0..6<br/>+ freeze (EPLR)"]
     RWARM -->|"RW image invalid"| FORCE["force crashloop = 4<br/>and reset"]
@@ -114,6 +114,21 @@ All of these perform an **ETWD hardware reset**; `sys_arch_reboot()` is
 overridden in [`health.c`](../src/health.c) so `kernel reboot cold` does the
 same thing. There is no separate warm/cold distinction on this board — only
 removing power is different.
+
+From hardware (even without a working RW bootloader or App shell):
+
+*   **Hold `SW2` (`EC_BSL_INVOKE`, GPJ6)** while powering the board on — or
+    hold `SW2` and tap `SW1` (reset) — to stay in **RO USB serial recovery**
+    (`Maui v1p2 RO Bootloader` / `Maui v2p0 RO Bootloader`). RO enables the
+    internal pull-down while sampling so a floating pin (e.g. on an eval board)
+    cannot trap the unit in RO, requires 5 consecutive high readings (~9 ms),
+    then restores GPJ6 to plain input.
+*   **Exit RO recovery** by releasing `SW2` and power-cycling (or tapping
+    `SW1`), or by uploading an image and sending `smpmgr os reset`.
+*   **Factory note**: `EC_BSL_INVOKE` is ignored once RW/App are running (so
+    DiagnoseMe's in-App BSL button check is unaffected), but a fixture must not
+    hold `SW2` or `TP58` high across power-on/reset or the unit will stop in
+    RO recovery.
 
 ---
 
@@ -477,9 +492,11 @@ write-protection only to stop *accidents*, not attacks.
 *   **Image versions are all `1.0.0`.** Direct-XIP otherwise picks the slot with
     the highest version; ties keep the first candidate. Do not rely on this —
     the slot hook now makes it moot for RO.
-*   **Do not use GPJ6 (`EC_BSL_INVOKE`)** for recovery entry on this board. The
-    App only exposes it as a plain input (`gpio get ec_bsl_invoke`); the
-    bootloaders ignore it (`CONFIG_BOOT_SERIAL_ENTRANCE_GPIO=n`).
+*   **`EC_BSL_INVOKE` (GPJ6 / `SW2`) enters RO recovery only at power-up/reset.**
+    RO samples it inside `boot_go_hook()` (`CONFIG_MAUI_RO_BSL_RECOVERY=y`,
+    keeping MCUboot's built-in `CONFIG_BOOT_SERIAL_ENTRANCE_GPIO=n` so EWPR
+    protection and the NVS serial descriptor are still set up). RW ignores it,
+    and the App only exposes it as a plain input (`gpio get ec_bsl_invoke`).
 *   **A version-string mismatch after flashing always means the bytes never
     reached the chip.** The 1 MB image contains exactly one version string and
     there is no secondary slot to hide a stale copy in.

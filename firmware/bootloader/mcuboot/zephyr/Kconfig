@@ -2,6 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+config MAUI_RO_BSL_RECOVERY
+	bool "RO Bootloader: enter USB serial recovery when BSL_INVOKE is held"
+	depends on BOARD_MAUI_V1P2_IT82002 || BOARD_MAUI_V2P0_IT82002
+	depends on BOOT_GO_HOOKS && GPIO
+	help
+	  In the RO Bootloader, sample ec_bsl_invoke (GPJ6, active-high SW2)
+	  with an internal pull-down and software debounce before validating
+	  the RW Bootloader. If it reads consistently high, skip chainloading
+	  and enter RO USB serial recovery with flash protection (EWPR0..2)
+	  and the NVS serial number descriptor prepared. Only built into the
+	  RO Bootloader (MAUI_RO_BOOTLOADER).
+
 config MAUI_EARLY_HOSTMUX
 	bool "RW Bootloader: set the host USB3 mux before the hub enumerates"
 	# The hook hardcodes the host mux SEL polarity (CC1 -> SEL=1) and the
