@@ -8,6 +8,9 @@
 #include "bootutil/bootutil_public.h"
 #include "bootutil/fault_injection_hardening.h"
 #include "bootutil/image.h"
+#ifdef CONFIG_MCUBOOT_ACTION_HOOKS
+#include "bootutil/mcuboot_status.h"
+#endif
 #include "flash_map_backend/flash_map_backend.h"
 #include "sysflash/sysflash.h"
 
@@ -298,6 +301,15 @@ uint8_t *usb_update_sn_string_descriptor(void)
 
 static void it82002_prepare_usb_serial_descriptor(void)
 {
+#if defined(MAUI_RW_BOOTLOADER)
+	/* Called from several recovery entries; mount NVS only once. */
+	static bool prepared;
+
+	if (prepared) {
+		return;
+	}
+	prepared = true;
+#endif
 	read_nvs_serial_number();
 	uint8_t *p = usb_get_device_descriptor();
 	if (!p) {
@@ -779,3 +791,22 @@ fih_ret boot_go_hook(struct boot_rsp *rsp)
 	/* Follow regular boot_go() to validate & jump */
 	FIH_RET(FIH_BOOT_HOOK_REGULAR);
 }
+
+#if IS_ENABLED(CONFIG_MCUBOOT_ACTION_HOOKS)
+/*
+ * MCUboot enters serial recovery on its own (not through boot_go_hook) when
+ * no valid image is found. Prepare the serial number descriptor there too,
+ * otherwise the legacy USB stack reports the unread NVS default pasted over
+ * the CONFIG_USB_DEVICE_SN template ("UninitializedDEF0123456789ABCDE").
+ */
+void mcuboot_status_change(mcuboot_status_type_t status)
+{
+#if defined(MAUI_RW_BOOTLOADER)
+	if (status == MCUBOOT_STATUS_SERIAL_DFU_ENTERED) {
+		it82002_prepare_usb_serial_descriptor();
+	}
+#else
+	ARG_UNUSED(status);
+#endif
+}
+#endif /* CONFIG_MCUBOOT_ACTION_HOOKS */
